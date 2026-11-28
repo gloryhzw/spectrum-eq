@@ -1,0 +1,15 @@
+# Tested with Python 3.11.9 on Windows 11 (build 26300) and these versions.
+numpy>=2.3            # 2.3.5
+scipy>=1.16           # 1.16.3  (filter design checks, single-precision FFT)
+pygame>=2.6           # 2.6.1
+PyAudioWPatch>=0.2.12 # 0.2.12.8  (WASAPI loopback capture)
+moderngl>=5.13        # 5.13.0  (GPU renderer; the app falls back to CPU without it)
+
+# hp_player.py only
+sounddevice>=0.5      # 0.5.3
+soundfile>=0.12       # 0.12.1
+
+# development
+pytest>=8             # 8.3.5   run_tests.cmd
+ziglang>=0.17         # 0.17.1  apo\build.cmd (clang + mingw headers, no Visual Studio needed)
+pyflakes>=4           # 4.1.0   lint

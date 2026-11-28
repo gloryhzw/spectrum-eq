@@ -1,0 +1,768 @@
+"""Interactive EQ layer drawn over the spectrum (used by spectrum.py).
+
+Mouse: drag a numbered dot = frequency + gain, drag HP / LP squares = cutoff, wheel = Q (or slope),
+       double-click empty space = new band, double-click a dot = cycle type, right-click = delete / off.
+Keys:  E show/hide  B bypass  T type  Del delete  arrows nudge  , . Q  A auto preamp  [ ] preamp
+       1-9 load preset  Ctrl+1-9 save preset  Tab next handle
+"""
+import copy
+import math
+import subprocess
+import threading
+import time
+
+import numpy as np
+import pygame
+
+import eq_core as E
+
+EQ_TOP = 24.0                                # EQ curve scale: +-24 dB over the plot height
+AMBER, AMBER_DIM, RED, GREEN = (245, 185, 70), (150, 115, 50), (235, 90, 70), (120, 200, 140)
+TYPE_NAME = {"peak": "Peak", "lowshelf": "Low shelf", "highshelf": "High shelf"}
+
+
+class EqEditor:
+    def __init__(self, fs, scale):
+        self.fs, self.scale = fs, scale
+        self.eq = E.load()
+        self.engine = E.engine_state()                     # installed / outdated / endpoints
+        self.installed = self.engine["installed"]
+        self.job = None            # running / finished engine install-uninstall
+        self.engine_changed = False   # tells spectrum.py to reopen its capture (audio service restarted)
+        self.confirm_t = 0.0       # "Uninstall? click again" window
+        self.presets = E.load_presets()
+        self.sel = None            # 'hp' | 'lp' | band index
+        self.hover = None
+        self.drag = None           # (id, start_mouse, start_values)
+        self.dirty = False
+        self.last_write = 0.0      # perf_counter of last write
+        self.write_epoch = 0.0     # wall clock of last write (compared with the plug-in log)
+        self.own_mtime = self._mtime()
+        self.last_check = 0.0
+        self.last_click = (None, 0.0)
+        self.geom = None           # (L, T, pw, ph) from the last draw
+        self.eq.setdefault("layout", 0)
+        self.msg, self.msg_t = "", 0.0
+        self.buttons = []          # [(rect, action)] from the last draw: Bands / Reset buttons
+        self.menu = None           # menu_ui.Menu shared with spectrum.py (set by it)
+        self.undo_eq, self.undo_t = None, 0.0
+        self._memo = {}            # name -> (key, value): EQ maths only re-run when the EQ / size changes
+
+    # ------------------------------------------------------------ geometry
+    def fx(self, f):
+        L, T, pw, ph = self.geom
+        return L + pw * math.log10(f / E.F_MIN) / math.log10(E.F_MAX / E.F_MIN)
+
+    def fy(self, g):
+        L, T, pw, ph = self.geom
+        return T + ph * (EQ_TOP - g) / (2 * EQ_TOP)
+
+    def x2f(self, x):
+        L, T, pw, ph = self.geom
+        return float(np.clip(E.F_MIN * (E.F_MAX / E.F_MIN) ** ((x - L) / pw), E.F_MIN, E.F_MAX))
+
+    def y2g(self, y):
+        L, T, pw, ph = self.geom
+        return float(np.clip(EQ_TOP - (y - T) / ph * 2 * EQ_TOP, -E.G_MAX, E.G_MAX))
+
+    def handles(self):
+        out = []
+        for k in ("hp", "lp"):
+            out.append((k, self.fx(self.eq[k]["f"]), self.fy(0)))
+        for i, b in enumerate(self.eq["bands"]):
+            out.append((i, self.fx(b["f"]), self.fy(b["g"])))
+        return out
+
+    def hit(self, pos):
+        if not self.geom:
+            return None
+        r = 13 * self.scale
+        best, bd = None, r
+        for hid, x, y in reversed(self.handles()):     # bands drawn last = on top
+            d = math.hypot(pos[0] - x, pos[1] - y)
+            if d <= bd:
+                best, bd = hid, d
+        return best
+
+    def in_plot(self, pos):
+        if not self.geom:
+            return False
+        L, T, pw, ph = self.geom
+        return L <= pos[0] <= L + pw and T <= pos[1] <= T + ph
+
+    # ------------------------------------------------------------ editing
+    def changed(self, note=None, keep_undo=False):
+        """Mark the EQ for writing. A real edit ends the 0 = undo window (reset / layout switch only)."""
+        self.dirty = True
+        if not keep_undo:
+            self.undo_eq = None
+        if note:
+            self.note(note)
+
+    def note(self, text):
+        self.msg, self.msg_t = text, time.perf_counter()
+
+    def obj(self, hid):
+        return self.eq[hid] if hid in ("hp", "lp") else self.eq["bands"][hid]
+
+    def memo(self, name, key, fn):
+        hit = self._memo.get(name)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        val = fn()
+        self._memo[name] = (key, val)
+        return val
+
+    def device_name(self):
+        """The playback device the engine is attached to (from the registry), for messages."""
+        eps = self.engine.get("endpoints") or []
+        return eps[0] if eps else "the output device"
+
+    def ui_key(self):
+        """Everything that changes how the EQ part of the window looks (incl. timed messages / buttons)."""
+        t = time.perf_counter()
+        return (repr(self.eq), self.sel, self.hover, self.drag is not None, self.installed, repr(self.engine),
+                self.job_running(), int(t * 2) if self.job_running() else 0, self.undo_open(),
+                t - self.confirm_t < 4.0, self.msg if t - self.msg_t < 2.0 else "", self.msg if t - self.msg_t < 6.0 else "",
+                self.status()[0], self.fs)
+
+    def eq_key(self):
+        return repr(self.eq), self.fs
+
+    def fixed(self):
+        return self.eq.get("layout", 0) != 0
+
+    def delete(self, hid):
+        if isinstance(hid, int) and self.fixed():
+            self.eq["bands"][hid]["g"] = 0.0          # fixed layout: bands can't be removed, only zeroed
+            self.changed(f"band {hid + 1} -> 0 dB")
+            return
+        if hid in ("hp", "lp"):
+            self.eq[hid]["on"] = False
+            self.changed(f"{hid.upper()} off")
+        else:
+            self.eq["bands"].pop(hid)
+            self.sel = None
+            self.changed("band deleted")
+
+    def cycle_type(self, hid):
+        if isinstance(hid, int) and self.fixed():
+            self.delete(hid)                          # double-click in a fixed layout = back to 0 dB
+            return
+        if isinstance(hid, int):
+            b = self.eq["bands"][hid]
+            b["type"] = E.BAND_TYPES[(E.BAND_TYPES.index(b["type"]) + 1) % len(E.BAND_TYPES)]
+            if b["type"] != "peak":
+                b["q"] = min(b["q"], 2.0)
+            self.changed(TYPE_NAME[b["type"]])
+        else:
+            self.eq[hid]["on"] = not self.eq[hid]["on"]
+            self.changed(f"{hid.upper()} {'on' if self.eq[hid]['on'] else 'off'}")
+
+    def wheel(self, hid, steps):
+        if hid in ("hp", "lp"):
+            p = self.eq[hid]
+            i = E.SLOPES.index(p["slope"]) if p["slope"] in E.SLOPES else 1
+            p["slope"] = E.SLOPES[int(np.clip(i + steps, 0, len(E.SLOPES) - 1))]
+            p["on"] = True
+            self.changed(f"{hid.upper()} {p['slope']} dB/oct")
+        else:
+            b = self.eq["bands"][hid]
+            b["q"] = float(np.clip(b["q"] * 1.15 ** steps, E.Q_MIN, E.Q_MAX))
+            self.changed()
+
+    def load_preset(self, slot):
+        p = self.presets.get(str(slot))
+        if not p:
+            self.note(f"preset {slot} is empty (Ctrl+{slot} saves the current EQ there)")
+            return
+        self.eq = copy.deepcopy(p["eq"])
+        self.eq.setdefault("layout", 0)
+        self.sel = None
+        self.changed(f"preset {slot}: {p['name']}")
+
+    UNDO_S = 6.0
+
+    def undo_open(self):
+        return self.undo_eq is not None and time.perf_counter() - self.undo_t < self.UNDO_S
+
+    def reset(self):
+        """Flat EQ. Pressing again (0 or the button) within 6 s undoes it."""
+        if self.undo_open():
+            self.eq, self.undo_eq = self.undo_eq, None
+            self.sel = None
+            self.changed("reset undone", keep_undo=True)
+            return
+        target = E.flat(self.eq.get("layout", 0))
+        if self.eq == target:
+            self.note("already flat")
+            return
+        self.undo_eq, self.undo_t = copy.deepcopy(self.eq), time.perf_counter()
+        self.eq = target
+        self.sel = None
+        self.changed("EQ reset to flat · 0 again = undo", keep_undo=True)
+
+    MENU = [(0, "Parametric", "place your own bands - double-click to add"),
+            (3, "3 bands", "bass shelf · mid · treble shelf"),
+            (5, "5 bands", "2 octaves apart"),
+            (10, "10 bands", "1 octave apart"),
+            (15, "15 bands", "2/3 octave apart"),
+            (31, "31 bands", "1/3 octave - classic graphic EQ")]
+
+    def band_items(self):
+        cur = self.eq.get("layout", 0)
+        return [{"label": title, "hint": desc, "checked": n == cur, "action": (lambda n=n: self.choose_layout(n))}
+                for n, title, desc in self.MENU]
+
+    def open_menu(self, at=None):
+        """Band-count picker (the shared menu), under the Bands button unless a position is given."""
+        if self.menu is None:
+            return
+        anchor = at or next((r for r, a in self.buttons if a == "layout"), None) or (40, 40)
+        self.menu.open(anchor, self.band_items(), tag="bands")
+
+    def choose_layout(self, n):
+        """Switch to band layout n (0 = parametric). The new bands are fitted to the current curve.
+        0 undoes for 6 s; trying several layouts in a row always converts from where you started."""
+        if n == self.eq.get("layout", 0):
+            return
+        if not self.undo_open():
+            self.undo_eq = copy.deepcopy(self.eq)
+        self.undo_t = time.perf_counter()
+        origin = self.undo_eq
+        eq = copy.deepcopy(origin) if n == origin.get("layout", 0) else E.with_layout(origin, n, self.fs)
+        if n == 0 and len(eq["bands"]) > E.MAX_FREE_BANDS:   # e.g. from 31-band: keep the bands in use
+            eq["bands"] = [b for b in eq["bands"] if abs(b["g"]) >= 0.05][:E.MAX_FREE_BANDS]
+        self.eq = eq
+        self.sel = None
+        if n:
+            sp = E.LAYOUTS[n]
+            self.changed(f"{n}-band EQ, {E.fmt_hz(sp[0][1])} - {E.fmt_hz(sp[-1][1])} · 0 = undo", keep_undo=True)
+        else:
+            self.changed("Parametric: double-click to add bands (up to %d) · 0 = undo" % E.MAX_FREE_BANDS, keep_undo=True)
+
+    def layout_label(self):
+        n = self.eq.get("layout", 0)
+        return f"Bands: {n}" if n else "Bands: parametric"
+
+
+    # ------------------------------------------------------------ engine (the plug-in)
+    def job_running(self):
+        return bool(self.job and self.job.get("running"))
+
+    def engine_button(self):
+        """(label, colour style) for the engine button. style: 'hot' amber, 'warn' red, 'busy', 'ok'."""
+        if self.job_running():
+            dots = "." * (1 + int(time.perf_counter() * 2) % 3)
+            what = {"install": "Installing", "uninstall": "Uninstalling"}[self.job["action"]]
+            return f"{what}{dots} approve the UAC prompt", "busy"
+        if not self.installed:
+            return "Install EQ engine", "hot"
+        if time.perf_counter() - self.confirm_t < 4.0:
+            return "Uninstall? click again", "warn"
+        if self.engine["outdated"]:
+            return "Update engine", "hot"
+        return "Engine on", "ok"
+
+    def engine_click(self):
+        if self.job_running():
+            return
+        if not self.installed:
+            self.run_engine("install")
+        elif time.perf_counter() - self.confirm_t < 4.0:
+            self.confirm_t = 0.0
+            self.run_engine("uninstall")
+        elif self.engine["outdated"]:
+            self.run_engine("install")                # install.ps1 over an existing install = update
+        else:
+            self.confirm_t = time.perf_counter()
+            self.note("click again within 4 s to uninstall the EQ engine (sound goes back to unprocessed)")
+
+    def run_engine(self, action):
+        """Run apo/try_apo.ps1 (install/update, with automatic rollback) or apo/uninstall.ps1 in a thread.
+        Both elevate with one UAC prompt and restart the Windows audio service (~2 s of silence)."""
+        script = E.APO_DIR / ("try_apo.ps1" if action == "install" else "uninstall.ps1")
+        self.job = {"running": True, "action": action}
+        self.note(f"{action}: approve the Windows UAC prompt · audio restarts for ~2 s")
+
+        def work():
+            try:
+                r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                                   capture_output=True, timeout=300, creationflags=0x08000000)   # CREATE_NO_WINDOW
+                out = (r.stdout + r.stderr).decode("utf-8", "replace")
+                code = r.returncode
+            except Exception as e:                    # timeout, powershell missing ...
+                out, code = str(e), -1
+            if "CANCELLED" in out:
+                ok, msg = False, f"{action} cancelled (UAC prompt declined)"
+            elif action == "install":
+                ok = "RESULT: WORKING" in out
+                msg = "EQ engine installed" if ok else (
+                    f"install failed - {self.device_name()} stopped working, so it was rolled back automatically (see apo/try.log)"
+                    if "FAILED (restored)" in out else f"install failed (exit {code}, see apo/try.log)")
+            else:
+                ok = code == 0 and "OK" in out
+                msg = "EQ engine uninstalled - sound is unprocessed" if ok else f"uninstall failed (exit {code}, see apo/uninstall.log)"
+            self.job = {"running": False, "action": action, "ok": ok, "msg": msg, "log": out[-2000:]}
+            self.engine_changed = ok or "FAILED (restored)" in out   # the audio service was restarted
+            self.last_check = 0.0                                     # refresh engine state on the next tick
+            self.note(msg)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def menu_items(self, eq_vis, toggle_vis):
+        """EQ part of the main menu."""
+        ok = self.installed and not self.job_running()
+        elabel, _ = self.engine_button()
+        items = [{"kind": "head", "label": "EQ"}]
+        eng = []                       # engine items: first when it's missing, otherwise last (away from daily use)
+        if self.job_running():
+            eng.append({"label": elabel, "enabled": False})
+        elif not self.installed:
+            eng.append({"label": "Install EQ engine", "hint": "UAC prompt", "action": lambda: self.run_engine("install")})
+        else:
+            if self.engine["outdated"]:
+                eng.append({"label": "Update EQ engine", "hint": "UAC prompt", "action": lambda: self.run_engine("install")})
+            eng.append({"label": "Uninstall EQ engine", "hint": "UAC prompt", "action": lambda: self.run_engine("uninstall")})
+        if not ok:
+            items += eng
+        presets = self.presets
+
+        def load_items():
+            return [{"label": f"{k}  {presets[str(k)]['name']}" if str(k) in presets else f"{k}  (empty)", "hint": str(k),
+                     "enabled": str(k) in presets, "action": (lambda k=k: self.load_preset(k))} for k in range(1, 10)]
+
+        def save_items():
+            return [{"label": f"{k}  " + (f"replace '{presets[str(k)]['name']}'" if str(k) in presets else "(empty)"),
+                     "hint": f"Ctrl+{k}", "action": (lambda k=k: self.save_preset(k))} for k in range(1, 10)]
+
+        def bypass():
+            self.eq["bypass"] = not self.eq["bypass"]
+            self.changed("EQ bypassed" if self.eq["bypass"] else "EQ on")
+
+        def auto():
+            self.eq["auto"] = not self.eq["auto"]
+            if not self.eq["auto"]:
+                self.eq["preamp"] = E.effective_preamp({**self.eq, "auto": True}, self.fs)
+            self.changed("auto preamp " + ("on" if self.eq["auto"] else "off"))
+
+        items += [
+            {"label": "Bypass EQ", "hint": "B", "checked": self.eq["bypass"], "enabled": ok, "action": bypass},
+            {"label": "Undo" if self.undo_open() else "Reset to flat", "hint": "0", "enabled": ok, "action": self.reset},
+            {"label": "Bands", "sub": self.band_items, "enabled": ok},
+            {"label": "Load preset", "sub": load_items, "enabled": ok},
+            {"label": "Save EQ as preset", "sub": save_items, "enabled": ok},
+            {"label": "Auto preamp (no clipping)", "hint": "A", "checked": self.eq["auto"], "enabled": ok, "action": auto},
+            {"label": "Show EQ curve", "hint": "E", "checked": eq_vis, "action": toggle_vis},
+        ]
+        if ok:
+            items += [{"kind": "sep"}] + eng
+        return items
+
+    def locked_note(self):
+        self.note("install the EQ engine first (button at the top)" if not self.job_running()
+                  else "wait for the engine install to finish")
+
+    def buttons_width(self, font):
+        return (font.size("Bands: parametric     ")[0] + font.size("Undo (0)")[0]
+                + font.size("Uninstall? click again")[0] + 66 * self.scale)
+
+    def draw_buttons(self, screen, x, y, h, font):
+        """[Bands: n (N)] [Reset (0)] at (x, y), height h. Returns the total width."""
+        s = self.scale
+        undo = self.undo_open()
+        self.buttons = []
+        x0 = x
+        elabel, estyle = self.engine_button()
+        row = [("engine", elabel, estyle)]
+        if self.installed and not self.job_running():          # EQ controls only exist with the engine
+            # the spaces after the layout label leave room for the drawn dropdown arrow
+            row += [("layout", self.layout_label() + "     ", "hot" if (self.menu and self.menu.tag == "bands") else "ok"),
+                    ("reset", "Undo (0)" if undo else "Reset (0)", "hot" if undo else "ok")]
+        for action, label, style in row:
+            hot = style in ("hot", "warn")
+            t = font.render(label, True, (20, 20, 20) if hot else ((160, 160, 165) if style == "busy" else (230, 230, 232)))
+            rect = pygame.Rect(int(x), int(y), int(t.get_width() + 16 * s), int(h))
+            hov = rect.collidepoint(pygame.mouse.get_pos()) and style != "busy"
+            fill = (RED if style == "warn" else AMBER) if hot else ((70, 72, 80) if hov else (44, 46, 52))
+            pygame.draw.rect(screen, fill, rect, border_radius=int(4 * s))
+            pygame.draw.rect(screen, AMBER if (hov or hot) else (90, 92, 100), rect, 1, border_radius=int(4 * s))
+            screen.blit(t, (rect.x + 8 * s, rect.centery - t.get_height() / 2))
+            if action == "layout":                       # dropdown arrow, drawn (the font has no ▾ glyph)
+                ax, ay, a = rect.right - 14 * s, rect.centery, 4 * s
+                pygame.draw.polygon(screen, (20, 20, 20) if hot else (200, 200, 205),
+                                    [(ax - a, ay - a / 2), (ax + a, ay - a / 2), (ax, ay + a / 2 + 1)])
+            self.buttons.append((rect, action))
+            x = rect.right + 6 * s
+        return x - x0
+
+    def save_preset(self, slot):
+        try:
+            self.presets = E.save_preset(slot, self.eq)
+            self.note(f"saved as preset {slot}")
+        except OSError as e:
+            self.note(f"couldn't save preset: {e}")
+
+    # ------------------------------------------------------------ events
+    def handle(self, ev, visible):
+        """Returns True if the event was used."""
+        if ev.type == pygame.KEYDOWN:
+            return self.key(ev, visible)
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button in (1, 3):   # buttons work with the curve shown or hidden
+            for rect, action in self.buttons:
+                if rect.collidepoint(ev.pos):
+                    if action == "engine":
+                        if ev.button == 1:
+                            self.engine_click()
+                    elif action == "reset":
+                        self.reset()
+                    else:
+                        self.open_menu()
+                    return True
+        if not visible or not self.geom:
+            return False
+        if not self.installed or self.job_running():           # no engine = nothing to edit
+            self.hover, self.drag = None, None
+            if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.in_plot(ev.pos):
+                self.locked_note()
+                return True
+            return False
+        now = time.perf_counter()
+        if ev.type == pygame.MOUSEMOTION:
+            if self.drag:
+                self.drag_to(ev.pos, pygame.key.get_mods() & pygame.KMOD_SHIFT)
+            else:
+                self.hover = self.hit(ev.pos)
+            return bool(self.drag)
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            hid = self.hit(ev.pos)
+            dbl = self.last_click[0] == (hid if hid is not None else "empty") and now - self.last_click[1] < 0.35
+            self.last_click = (hid if hid is not None else "empty", now)
+            if hid is not None:
+                self.sel = hid
+                if dbl:
+                    self.cycle_type(hid)
+                else:
+                    o = self.obj(hid)
+                    self.drag = (hid, ev.pos, dict(o))
+                return True
+            if self.in_plot(ev.pos):
+                if dbl and self.fixed():
+                    self.note(f"fixed {self.eq['layout']}-band layout · N until 'Bands: free' to add your own")
+                elif dbl:
+                    if len(self.eq["bands"]) >= E.MAX_FREE_BANDS:
+                        self.note(f"max {E.MAX_FREE_BANDS} bands")
+                    else:
+                        g = self.y2g(ev.pos[1])
+                        self.eq["bands"].append(E._band("peak", round(self.x2f(ev.pos[0]), 1), round(g * 2) / 2, 1.0))
+                        self.sel = len(self.eq["bands"]) - 1
+                        self.changed("band added")
+                else:
+                    self.sel = None
+                return True
+            return False
+        if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1 and self.drag:
+            self.drag = None
+            self.dirty = True
+            return True
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 3:
+            hid = self.hit(ev.pos)
+            if hid is not None:
+                self.delete(hid)
+                return True
+            return False
+        if ev.type == pygame.MOUSEWHEEL:
+            hid = self.hover if self.hover is not None else self.sel
+            if hid is not None and (hid in ("hp", "lp") or hid < len(self.eq["bands"])):
+                self.wheel(hid, ev.y)
+                return True
+        return False
+
+    def drag_to(self, pos, fine):
+        hid, start, orig = self.drag
+        o = self.obj(hid)
+        k = 0.15 if fine else 1.0
+        x = start[0] + (pos[0] - start[0]) * k
+        y = start[1] + (pos[1] - start[1]) * k
+        x0, y0 = self.fx(orig["f"]), self.fy(orig.get("g", 0))
+        if not (isinstance(hid, int) and self.fixed()):        # fixed layouts: gain only
+            o["f"] = round(self.x2f(x0 + (x - start[0])), 1)
+        if hid in ("hp", "lp"):
+            o["on"] = True
+        else:
+            o["g"] = round(self.y2g(y0 + (y - start[1])) * 10) / 10
+        self.changed()
+
+    def key(self, ev, visible):
+        k, mods = ev.key, ev.mod
+        ctrl = mods & pygame.KMOD_CTRL
+        if k == pygame.K_e:
+            return "toggle"                       # spectrum.py owns visibility
+        if not self.installed or self.job_running():
+            if k in (pygame.K_b, pygame.K_n, pygame.K_0, pygame.K_KP0, pygame.K_a) or pygame.K_1 <= k <= pygame.K_9:
+                self.locked_note()
+                return True
+            return False
+        if k == pygame.K_b:
+            self.eq["bypass"] = not self.eq["bypass"]
+            self.changed("EQ bypassed" if self.eq["bypass"] else "EQ on")
+            return True
+        if k in (pygame.K_0, pygame.K_KP0):
+            self.reset()
+            return True
+        if k == pygame.K_n:
+            self.open_menu()
+            return True
+        if pygame.K_1 <= k <= pygame.K_9:
+            slot = k - pygame.K_0
+            self.save_preset(slot) if ctrl else self.load_preset(slot)
+            return True
+        if not visible:
+            return False
+        if k == pygame.K_a:
+            self.eq["auto"] = not self.eq["auto"]
+            if not self.eq["auto"]:
+                self.eq["preamp"] = E.effective_preamp({**self.eq, "auto": True}, self.fs)
+            self.changed("auto preamp " + ("on" if self.eq["auto"] else "off"))
+            return True
+        if k in (pygame.K_LEFTBRACKET, pygame.K_RIGHTBRACKET):
+            if self.eq["auto"]:
+                self.eq["preamp"] = E.effective_preamp(self.eq, self.fs)
+                self.eq["auto"] = False
+            self.eq["preamp"] = float(np.clip(self.eq["preamp"] + (0.5 if k == pygame.K_RIGHTBRACKET else -0.5), -30, 12))
+            self.changed(f"preamp {self.eq['preamp']:+.1f} dB (manual)")
+            return True
+        if k == pygame.K_TAB:
+            ids = ["hp", "lp"] + list(range(len(self.eq["bands"])))
+            i = ids.index(self.sel) if self.sel in ids else -1
+            self.sel = ids[(i + (-1 if mods & pygame.KMOD_SHIFT else 1)) % len(ids)]
+            return True
+        if self.sel is None:
+            return False
+        if self.sel not in ("hp", "lp") and self.sel >= len(self.eq["bands"]):
+            self.sel = None
+            return False
+        if k in (pygame.K_LEFT, pygame.K_RIGHT) and isinstance(self.sel, int) and self.fixed():
+            self.sel = int(np.clip(self.sel + (1 if k == pygame.K_RIGHT else -1), 0, len(self.eq["bands"]) - 1))
+            return True                                        # fixed layout: arrows walk the bands
+        if k == pygame.K_t:
+            if isinstance(self.sel, int) and self.fixed():
+                self.note("band types are fixed in a layout")
+                return True
+            self.cycle_type(self.sel)
+        elif k in (pygame.K_DELETE, pygame.K_BACKSPACE):
+            self.delete(self.sel)
+        elif k in (pygame.K_LEFT, pygame.K_RIGHT):
+            o = self.obj(self.sel)
+            step = 2 ** ((1 / 3 if mods & pygame.KMOD_SHIFT else 1 / 24) * (1 if k == pygame.K_RIGHT else -1))
+            o["f"] = round(float(np.clip(o["f"] * step, E.F_MIN, E.F_MAX)), 1)
+            self.changed()
+        elif k in (pygame.K_UP, pygame.K_DOWN) and self.sel not in ("hp", "lp"):
+            o = self.obj(self.sel)
+            o["g"] = round(float(np.clip(o["g"] + (2 if mods & pygame.KMOD_SHIFT else 0.5) * (1 if k == pygame.K_UP else -1),
+                                         -E.G_MAX, E.G_MAX)), 1)
+            self.changed()
+        elif k in (pygame.K_COMMA, pygame.K_PERIOD):
+            self.wheel(self.sel, 1 if k == pygame.K_PERIOD else -1)
+        else:
+            return False
+        return True
+
+    # ------------------------------------------------------------ file sync
+    def _mtime(self):
+        try:
+            return E.CFG_PATH.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def tick(self, now):
+        if self.dirty and now - self.last_write > 0.03:          # ~30 writes/s max while dragging
+            if E.save(self.eq, self.fs):
+                self.write_epoch = time.time()
+                self.own_mtime = self._mtime()
+            elif self.installed:
+                self.note("can't write the EQ file")
+            self.dirty, self.last_write = False, now
+        if now - self.last_check > 1.0 and not self.drag and not self.dirty and not self.job_running():
+            forced = self.last_check == 0                          # 0 = refresh now (e.g. right after an install)
+            self.last_check = now                                  # hand edits in Notepad: every second
+            if forced or now - getattr(self, "last_engine_check", -99) > 3.0:
+                self.last_engine_check = now                       # engine state (registry): every 3 s
+                self.engine = E.engine_state()
+                self.installed = self.engine["installed"]
+            m = self._mtime()
+            if m and abs(m - self.own_mtime) > 1e-6:
+                self.eq, self.own_mtime = E.load(), m
+                self.sel = None
+                self.note("eq.txt changed on disk - reloaded")
+
+    # ------------------------------------------------------------ drawing
+    def status(self):
+        if self.job_running():
+            return "EQ engine: working…", AMBER
+        if not self.installed:
+            return "EQ engine not installed", RED
+        if self.eq["bypass"]:
+            return "EQ BYPASS (B)", AMBER
+        pre = self.memo("pre", self.eq_key(), lambda: E.effective_preamp(self.eq, self.fs))
+        live = ""
+        if self.write_epoch:
+            age = time.time() - self.write_epoch
+            if E.applied_since(self.write_epoch):
+                live = "  ·  live"
+            elif age > 1.5:
+                live = f"  · applies when {self.device_name()} plays"
+        auto = "auto" if self.eq["auto"] else "manual"
+        return f"EQ  {E.describe(self.eq)}  ·  preamp {pre:+.1f} dB ({auto}){live}", AMBER
+
+    def _overlay(self, size, L, T, pw, ph, font):
+        """EQ layer (right scale, 0 dB line, fill, curves, handles) on a transparent surface.
+        Cached by draw(): only re-rendered when the EQ, the window, the selection or the hover changes."""
+        s = self.scale
+        surf = pygame.Surface(size, pygame.SRCALPHA)
+        byp = self.eq["bypass"]
+        col = (130, 130, 135) if byp else AMBER
+        # EQ dB scale on the right + 0 dB reference
+        for g in (-24, -12, 0, 12, 24):
+            y = self.fy(g)
+            t = font.render(f"{g:+d}" if g else "0", True, AMBER_DIM)
+            yy = min(max(y - t.get_height() / 2, T), T + ph - t.get_height())
+            surf.blit(t, (L + pw + 6 * s, yy))
+        y0 = self.fy(0)
+        for x in range(int(L), int(L + pw), int(10 * s)):
+            pygame.draw.line(surf, AMBER_DIM, (x, y0), (x + 5 * s, y0))
+
+        n = max(80, int(pw / 3))
+        xs = np.linspace(L, L + pw, n)
+        fr = E.F_MIN * (E.F_MAX / E.F_MIN) ** ((xs - L) / pw)
+        db = self.memo("curve", (self.eq_key(), n, L, pw),                 # shape only; preamp is in the status
+                       lambda: E.response_db(self.eq, fr, self.fs, with_preamp=False))
+        ys = np.clip(self.fy(db), T, T + ph)
+        pts = list(zip(xs, ys))
+        # soft fill between curve and 0 dB
+        fill = pygame.Surface((pw + 2, ph + 2), pygame.SRCALPHA)
+        poly = [(x - L, y - T) for x, y in pts] + [(pw, y0 - T), (0, y0 - T)]
+        pygame.draw.polygon(fill, (*col, 34), poly)
+        surf.blit(fill, (L, T))
+        # selected band's own curve
+        if self.sel is not None and (self.sel in ("hp", "lp") or self.sel < len(self.eq["bands"])):
+            own = self.memo("own", (self.eq_key(), n, L, pw, self.sel),
+                            lambda: E.response_db(self.eq, fr, self.fs, which=self.sel))
+            pygame.draw.aalines(surf, AMBER_DIM, False, list(zip(xs, np.clip(self.fy(own), T, T + ph))))
+        pygame.draw.lines(surf, col, False, pts, max(2, int(2 * s)))
+
+        # handles (smaller when bands are dense, e.g. 31-band)
+        bx = sorted(self.fx(b["f"]) for b in self.eq["bands"])
+        gap = min((b - a for a, b in zip(bx, bx[1:])), default=99 * s)
+        r = max(5 * s, min(8 * s, gap * 0.45))
+        for hid, x, y in self.handles():
+            o = self.obj(hid)
+            on = o.get("on", True)
+            selected, hov = hid == self.sel, hid == self.hover
+            if hid in ("hp", "lp"):
+                rect = pygame.Rect(0, 0, 2 * r, 2 * r); rect.center = (x, y)
+                if on:
+                    pygame.draw.rect(surf, col if (selected or hov) else (60, 50, 30), rect, border_radius=int(3 * s))
+                pygame.draw.rect(surf, col if on else (90, 90, 95), rect, max(1, int(2 * s)), border_radius=int(3 * s))
+                t = font.render(hid.upper(), True, col if on else (110, 110, 115))
+                surf.blit(t, (x - t.get_width() / 2, y + r + 2 * s))
+            else:
+                pygame.draw.circle(surf, col if (selected or hov) else (60, 50, 30), (x, y), r)
+                pygame.draw.circle(surf, col, (x, y), r, max(1, int(2 * s)))
+                if not self.fixed():                                    # parametric: number the bands
+                    t = font.render(str(hid + 1), True, (20, 20, 20) if (selected or hov) else col)
+                    surf.blit(t, (x - t.get_width() / 2, y - t.get_height() / 2))
+                elif selected or hov:                                   # graphic EQ: frequency is what matters
+                    b = self.eq["bands"][hid]
+                    t = font.render(f"{E.fmt_hz(b['f'])}  {b['g']:+.1f} dB", True, (235, 235, 238))
+                    tx = min(max(x - t.get_width() / 2, L), L + pw - t.get_width())
+                    ty = y - r - t.get_height() - 4 * s if y - r - t.get_height() - 4 * s > T else y + r + 4 * s
+                    bgl = pygame.Surface((t.get_width() + 8 * s, t.get_height() + 2 * s), pygame.SRCALPHA)
+                    bgl.fill((16, 17, 20, 220))
+                    surf.blit(bgl, (tx - 4 * s, ty - s)); surf.blit(t, (tx, ty))
+
+        return surf
+
+    def draw(self, screen, L, T, pw, ph, font, big):
+        self.geom = (L, T, pw, ph)
+        s = self.scale
+        if not self.installed or self.job_running():
+            self.draw_locked(screen, L, T, pw, ph, font, big)
+            return
+        W, H = screen.get_size()
+        key = (self.eq_key(), L, T, pw, ph, W, H, self.sel, self.hover)
+        layer = self.memo("overlay", key, lambda: self._overlay((W, H), L, T, pw, ph, font))
+        top, bottom = max(0, int(T - 12 * s)), min(H, int(T + ph + 30 * s))
+        screen.blit(layer, (0, top), area=pygame.Rect(0, top, W, bottom - top))
+
+        # status (top-left of the plot) and selected-handle details (bottom-left)
+        txt, c = self.status()
+        room = pw - 24 * s - self.buttons_width(font) - 8 * s
+        if big.size(txt)[0] > room:                                    # narrow window: compact form
+            txt = txt.replace("EQ  ", "").replace(" (auto)", "").replace(" (manual)", "").replace("preamp ", "")
+        while len(txt) > 4 and big.size(txt)[0] > room:
+            txt = txt[:-2].rstrip() + "…"
+        st = big.render(txt, True, c)
+        bg = pygame.Surface((st.get_width() + 12 * s, st.get_height() + 6 * s), pygame.SRCALPHA)
+        bg.fill((16, 17, 20, 200))
+        screen.blit(bg, (L + 6 * s, T + 6 * s)); screen.blit(st, (L + 12 * s, T + 9 * s))
+        self.draw_buttons(screen, L + 6 * s + bg.get_width() + 8 * s, T + 6 * s, bg.get_height(), font)
+        info = self.detail()
+        if time.perf_counter() - self.msg_t < 2.0 and self.msg:
+            info = (info + "   ·   " if info else "") + self.msg
+        if info:
+            t = font.render(info, True, (230, 230, 232))
+            bg = pygame.Surface((min(pw - 12 * s, t.get_width() + 12 * s), t.get_height() + 6 * s), pygame.SRCALPHA)
+            bg.fill((16, 17, 20, 210))
+            yb = T + ph - bg.get_height() - 6 * s
+            screen.blit(bg, (L + 6 * s, yb)); screen.blit(t, (L + 12 * s, yb + 3 * s), area=pygame.Rect(0, 0, pw - 24 * s, 999))
+
+    def draw_locked(self, screen, L, T, pw, ph, font, big):
+        """No engine: status + Install button, and a short explanation in the middle of the plot."""
+        s = self.scale
+        txt, c = self.status()
+        room = pw - 24 * s - self.buttons_width(font)
+        while len(txt) > 4 and big.size(txt)[0] > room:
+            txt = txt[:-2].rstrip() + "…"
+        st = big.render(txt, True, c)
+        bg = pygame.Surface((st.get_width() + 12 * s, st.get_height() + 6 * s), pygame.SRCALPHA)
+        bg.fill((16, 17, 20, 200))
+        screen.blit(bg, (L + 6 * s, T + 6 * s)); screen.blit(st, (L + 12 * s, T + 9 * s))
+        self.draw_buttons(screen, L + 6 * s + bg.get_width() + 8 * s, T + 6 * s, bg.get_height(), font)
+        lines = (["Installing the EQ engine…", "Approve the Windows UAC prompt. Audio restarts for about 2 seconds."]
+                 if self.job_running() and self.job["action"] == "install" else
+                 ["Uninstalling the EQ engine…", "Approve the Windows UAC prompt. Audio restarts for about 2 seconds."]
+                 if self.job_running() else
+                 ["The EQ needs its engine: a small plug-in inside Windows audio.",
+                  "Click 'Install EQ engine' (one UAC prompt, ~2 s audio restart, automatic rollback if anything fails).",
+                  "The spectrum works without it."])
+        msg = self.msg if time.perf_counter() - self.msg_t < 6.0 else ""
+        if msg:
+            lines = lines + ["", msg]
+        y = T + ph / 2 - len(lines) * font.get_height() * 0.7
+        for i, ln in enumerate(lines):
+            t = (big if i == 0 else font).render(ln, True, AMBER if i == 0 else (215, 215, 220))
+            if t.get_width() > pw - 20 * s:
+                t = pygame.transform.smoothscale(t, (int(pw - 20 * s), int(t.get_height() * (pw - 20 * s) / t.get_width())))
+            panel = pygame.Surface((t.get_width() + 16 * s, t.get_height() + 4 * s), pygame.SRCALPHA)
+            panel.fill((16, 17, 20, 210))
+            screen.blit(panel, (L + (pw - panel.get_width()) / 2, y - 2 * s))
+            screen.blit(t, (L + (pw - t.get_width()) / 2, y))
+            y += t.get_height() + 6 * s
+
+    def detail(self):
+        h = self.sel
+        if h is None:
+            return "double-click to add a band · drag dots · wheel = Q / slope · right-click = delete" if self.geom and not self.eq["bands"] else ""
+        if h in ("hp", "lp"):
+            p = self.eq[h]
+            state = f"{E.fmt_hz(p['f'])}  {p['slope']} dB/oct" if p["on"] else "off (drag or double-click to turn on)"
+            return f"{'High-pass' if h == 'hp' else 'Low-pass'}  {state}   ·  wheel = slope · right-click = off"
+        if h >= len(self.eq["bands"]):
+            return ""
+        b = self.eq["bands"][h]
+        if self.fixed():
+            return (f"{h + 1}/{len(self.eq['bands'])}  {TYPE_NAME[b['type']]}  {E.fmt_hz(b['f'])}  {b['g']:+.1f} dB  Q {b['q']:.2f}"
+                    f"   ·  drag up/down · ←→ next band · wheel = Q · right-click = 0 dB")
+        return (f"{h + 1}  {TYPE_NAME[b['type']]}  {E.fmt_hz(b['f'])}  {b['g']:+.1f} dB  Q {b['q']:.2f}"
+                f"   ·  wheel = Q · T = type · Del = delete · Shift = fine")

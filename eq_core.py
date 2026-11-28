@@ -1,0 +1,314 @@
+"""EQ model shared by the spectrum app and the AudioFilter EQ plug-in (apo/afx_apo.dll).
+
+The plug-in reads C:\\ProgramData\\AudioFilterEQ\\eq.txt; this module reads/writes that file and computes
+the exact same response (RBJ cookbook biquads, Butterworth HP/LP as cascaded sections).
+"""
+import copy
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+
+CFG_PATH = Path(r"C:\ProgramData\AudioFilterEQ\eq.txt")
+LOG_PATH = Path(r"C:\ProgramData\AudioFilterEQ\apo.log")
+DLL_PATH = Path(r"C:\Program Files\AudioFilterEQ\afx_apo.dll")
+PRESET_FILE = Path(__file__).resolve().parent / "eq_presets.json"
+BAND_TYPES = ["peak", "lowshelf", "highshelf"]
+SLOPES = [12, 24, 36, 48]
+MAX_FREE_BANDS = 24          # free (parametric) mode; the plug-in holds 64 filters incl. HP/LP
+MAX_BANDS = 31
+F_MIN, F_MAX, G_MAX, Q_MIN, Q_MAX = 20.0, 20000.0, 18.0, 0.3, 10.0
+
+# Fixed band layouts (graphic EQ): standard centre frequencies, Q from the band spacing.
+# Q for a band b octaves wide = sqrt(2^b) / (2^b - 1).
+_Q = lambda octaves: math.sqrt(2 ** octaves) / (2 ** octaves - 1)
+LAYOUTS = {
+    3: [("lowshelf", 100, 0.7), ("peak", 1000, 0.7), ("highshelf", 8000, 0.7)],
+    5: [("peak", f, _Q(2)) for f in (63, 250, 1000, 4000, 16000)],
+    10: [("peak", f, _Q(1)) for f in (31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)],
+    15: [("peak", f, _Q(2 / 3)) for f in (25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000)],
+    31: [("peak", f, _Q(1 / 3)) for f in (20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800,
+                                          1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000)],
+}
+LAYOUT_ORDER = [0, 3, 5, 10, 15, 31]       # 0 = free
+
+
+def flat(layout=0):
+    eq = {"hp": {"on": False, "f": 45.0, "slope": 24}, "lp": {"on": False, "f": 16000.0, "slope": 24},
+          "bands": [], "preamp": 0.0, "auto": True, "bypass": False, "layout": 0}
+    return with_layout(eq, layout) if layout else eq
+
+
+def _band(t, f, g, q):
+    return {"type": t, "f": float(f), "g": float(g), "q": float(q)}
+
+
+def with_layout(eq, n, fs=48000):
+    """Same EQ with a new band layout. Fixed layouts start from the current curve's level at each
+    centre (HP/LP and preamp excluded), so the sound stays close to what it was."""
+    out = copy.deepcopy(eq)
+    out["layout"] = n
+    if n == 0:
+        return out                                   # free: keep the bands as they are, now editable freely
+    spec = LAYOUTS[n]
+    centres = [f for _, f, _ in spec]
+    target = response_db(eq, centres, fs, which="bands") if eq["bands"] else np.zeros(len(spec))
+    # Neighbouring bands overlap and add up, so setting each band to the target level overshoots.
+    # Fit instead: nudge the gains until the summed curve hits the target at every centre.
+    g = target.copy()
+    for _ in range(25):
+        trial = {**out, "bands": [_band(t, f, gi, q) for (t, f, q), gi in zip(spec, g)]}
+        err = target - response_db(trial, centres, fs, which="bands")
+        if np.max(np.abs(err)) < 0.05:
+            break
+        g = np.clip(g + 0.6 * err, -G_MAX, G_MAX)
+    out["bands"] = [_band(t, f, float(np.clip(round(gi * 2) / 2, -G_MAX, G_MAX)) + 0.0, round(q, 3))
+                    for (t, f, q), gi in zip(spec, g)]
+    return out
+
+
+BUILTIN_PRESETS = {
+    "1": {"name": "Flat", "eq": flat()},
+    "2": {"name": "HP 45 Hz", "eq": {**flat(), "hp": {"on": True, "f": 45.0, "slope": 24}}},
+    "3": {"name": "Bass +", "eq": {**flat(), "hp": {"on": True, "f": 25.0, "slope": 24},
+                                   "bands": [_band("lowshelf", 90, 4, 0.7)]}},
+    "4": {"name": "Vocal", "eq": {**flat(), "hp": {"on": True, "f": 60.0, "slope": 12},
+                                  "bands": [_band("peak", 250, -2, 1.0), _band("peak", 3000, 2.5, 1.2)]}},
+    "5": {"name": "Night", "eq": {**flat(), "bands": [_band("lowshelf", 120, -4, 0.7), _band("highshelf", 6000, -3, 0.7)]}},
+}
+
+
+# ------------------------------------------------------------------ file format
+def to_text(eq, fs=48000):
+    lines = ["# AudioFilter EQ - written by spectrum.py (hand edits are fine)"]
+    lines.append(f"bypass {1 if eq['bypass'] else 0}")
+    lines.append(f"autopreamp {1 if eq['auto'] else 0}")
+    lines.append(f"layout {eq.get('layout', 0)}")              # UI only; the plug-in ignores it
+    lines.append(f"preamp {effective_preamp(eq, fs) + 0.0:.2f}")          # + 0.0 turns -0.0 into 0.0
+    for k in ("hp", "lp"):
+        p = eq[k]
+        lines.append(f"{k if p['on'] else k + 'off'} {p['f']:.1f} {p['slope']}")
+    for b in eq["bands"]:
+        lines.append(f"{b['type']} {b['f']:.1f} {b['g']:.2f} {b['q']:.3f}")
+    return "\n".join(lines) + "\n"
+
+
+def parse(text):
+    eq = flat()
+    for ln in text.splitlines():
+        ln = ln.split("#", 1)[0].split()
+        if len(ln) < 2:
+            continue
+        try:
+            t, v = ln[0].lower(), [float(x) for x in ln[1:]]
+        except ValueError:
+            continue
+        if t == "bypass":
+            eq["bypass"] = v[0] != 0
+        elif t == "autopreamp":
+            eq["auto"] = v[0] != 0
+        elif t == "layout":
+            eq["layout"] = int(v[0]) if int(v[0]) in LAYOUTS else 0
+        elif t == "preamp":
+            eq["preamp"] = v[0]
+        elif t in ("hp", "lp", "hpoff", "lpoff") and len(v) >= 2:
+            k = t[:2]
+            slope = int(v[1])
+            eq[k] = {"on": t in ("hp", "lp") and slope >= 12, "f": v[0], "slope": slope if slope in SLOPES else 24}
+        elif t in BAND_TYPES and len(v) >= 3 and len(eq["bands"]) < MAX_BANDS:
+            eq["bands"].append(_band(t, v[0], v[1], v[2]))
+    if not any(l.split()[:1] == ["autopreamp"] for l in text.splitlines()):
+        eq["auto"] = eq["preamp"] == 0       # hand-written file without the flag: auto unless it sets a preamp
+    if eq["layout"] and [(b["type"], b["f"]) for b in eq["bands"]] != [(t, float(f)) for t, f, _ in LAYOUTS[eq["layout"]]]:
+        eq["layout"] = 0                     # hand-edited bands no longer match the layout: treat as free
+    return eq
+
+
+def load():
+    try:
+        return parse(CFG_PATH.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return flat()
+
+
+def save(eq, fs=48000):
+    """Atomic write (the plug-in never sees a half-written file). Returns False if the folder isn't there."""
+    try:
+        tmp = CFG_PATH.with_suffix(".tmp")
+        tmp.write_text(to_text(eq, fs), encoding="ascii")
+        os.replace(tmp, CFG_PATH)
+        return True
+    except OSError:
+        return False
+
+
+APO_DIR = Path(__file__).resolve().parent / "apo"
+BUILD_DLL = APO_DIR / "afx_apo.dll"
+CLSID = "{CCA7328E-7061-402F-8638-ED43D90CA155}"
+_hash_cache = {}
+
+
+def _digest(path):
+    """sha1 of a file, cached by (size, mtime)."""
+    import hashlib
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_size, st.st_mtime)
+    if key not in _hash_cache:
+        _hash_cache[key] = hashlib.sha1(path.read_bytes()).hexdigest()
+    return _hash_cache[key]
+
+
+def engine_state():
+    """{'installed': plug-in attached to a playback device AND its DLL present,
+        'endpoints': [names], 'outdated': installed DLL differs from the latest build in apo/}"""
+    import winreg
+    base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
+    fx = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},"
+    names = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+            i = 0
+            while True:
+                try:
+                    ep = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(root, ep + r"\FxProperties") as k:
+                        hit = False
+                        for slot in (1, 2, 5, 6, 7):
+                            try:
+                                if str(winreg.QueryValueEx(k, fx + str(slot))[0]).upper() == CLSID:
+                                    hit = True
+                            except OSError:
+                                pass
+                    if hit:
+                        try:
+                            with winreg.OpenKey(root, ep + r"\Properties") as p:
+                                nm = winreg.QueryValueEx(p, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6")[0]
+                        except OSError:
+                            nm = ep
+                        names.append(nm)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    installed = bool(names) and DLL_PATH.exists()
+    outdated = installed and BUILD_DLL.exists() and _digest(BUILD_DLL) != _digest(DLL_PATH)
+    return {"installed": installed, "endpoints": names, "outdated": outdated}
+
+
+def engine_installed():
+    return engine_state()["installed"]
+
+
+def applied_since(t):
+    """True if the plug-in logged a config load after time t (epoch seconds)."""
+    try:
+        return LOG_PATH.stat().st_mtime >= t - 0.05
+    except OSError:
+        return False
+
+
+# ------------------------------------------------------------------ maths (same as the DLL)
+def biquad(kind, f, g, q, fs):
+    w0 = 2 * np.pi * f / fs
+    cw, sw = np.cos(w0), np.sin(w0)
+    al = sw / (2 * q)
+    A = 10 ** (g / 40)
+    sA = np.sqrt(A)
+    if kind == "hp":
+        b = [(1 + cw) / 2, -(1 + cw), (1 + cw) / 2]; a = [1 + al, -2 * cw, 1 - al]
+    elif kind == "lp":
+        b = [(1 - cw) / 2, 1 - cw, (1 - cw) / 2]; a = [1 + al, -2 * cw, 1 - al]
+    elif kind == "peak":
+        b = [1 + al * A, -2 * cw, 1 - al * A]; a = [1 + al / A, -2 * cw, 1 - al / A]
+    elif kind == "lowshelf":
+        b = [A * ((A + 1) - (A - 1) * cw + 2 * sA * al), 2 * A * ((A - 1) - (A + 1) * cw), A * ((A + 1) - (A - 1) * cw - 2 * sA * al)]
+        a = [(A + 1) + (A - 1) * cw + 2 * sA * al, -2 * ((A - 1) + (A + 1) * cw), (A + 1) + (A - 1) * cw - 2 * sA * al]
+    else:  # highshelf
+        b = [A * ((A + 1) + (A - 1) * cw + 2 * sA * al), -2 * A * ((A - 1) + (A + 1) * cw), A * ((A + 1) + (A - 1) * cw - 2 * sA * al)]
+        a = [(A + 1) - (A - 1) * cw + 2 * sA * al, 2 * ((A - 1) - (A + 1) * cw), (A + 1) - (A - 1) * cw - 2 * sA * al]
+    return np.array(b) / a[0], np.array(a) / a[0]
+
+
+def sections(eq, fs, which="all"):
+    """List of (b, a). which = 'all', 'hp', 'lp' or a band index."""
+    out = []
+    for k in ("hp", "lp"):
+        p = eq[k]
+        if p["on"] and which in ("all", k) and F_MIN / 2 < p["f"] < fs * 0.499:
+            order = (p["slope"] // 6) & ~1
+            for i in range(order // 2):
+                q = 1 / (2 * np.sin((2 * i + 1) * np.pi / (2 * order)))
+                out.append(biquad(k, p["f"], 0, q, fs))
+    for i, b in enumerate(eq["bands"]):
+        if which in ("all", "bands", i) and 1 < b["f"] < fs * 0.499 and abs(b["g"]) >= 0.005:   # 0 dB = no-op
+            out.append(biquad(b["type"], b["f"], b["g"], b["q"], fs))
+    return out
+
+
+def response_db(eq, freqs, fs, which="all", with_preamp=True):
+    z1 = np.exp(-2j * np.pi * np.asarray(freqs, float) / fs)
+    h = np.ones(len(z1), complex)
+    for b, a in sections(eq, fs, which):
+        h *= (b[0] + b[1] * z1 + b[2] * z1 ** 2) / (a[0] + a[1] * z1 + a[2] * z1 ** 2)
+    db = 20 * np.log10(np.abs(h) + 1e-12)
+    if which == "all" and with_preamp:
+        db += effective_preamp(eq, fs)
+    return db
+
+
+_GRID = np.geomspace(F_MIN, F_MAX, 600)
+
+
+def effective_preamp(eq, fs=48000):
+    """Auto: just enough cut that the curve never goes above 0 dB (no clipping from boosts)."""
+    if not eq["auto"]:
+        return float(np.clip(eq["preamp"], -30, 12))
+    peak = float(np.max(response_db(eq, _GRID, fs, with_preamp=False)))
+    return -round(max(0.0, peak), 1) + 0.0          # + 0.0: never show "-0.0"
+
+
+# ------------------------------------------------------------------ presets
+def load_presets():
+    pr = copy.deepcopy(BUILTIN_PRESETS)
+    try:
+        pr.update(json.loads(PRESET_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+    return pr
+
+
+def save_preset(slot, eq, name=None):
+    pr = load_presets()
+    pr[str(slot)] = {"name": name or f"Preset {slot}", "eq": copy.deepcopy(eq), "saved": time.strftime("%Y-%m-%d %H:%M")}
+    user = {k: v for k, v in pr.items() if k not in BUILTIN_PRESETS or v != BUILTIN_PRESETS[k]}
+    PRESET_FILE.write_text(json.dumps(user, indent=1), encoding="utf-8")
+    return pr
+
+
+def describe(eq):
+    parts = []
+    if eq["hp"]["on"]:
+        parts.append(f"HP {eq['hp']['f']:.0f} Hz/{eq['hp']['slope']}")
+    if eq["lp"]["on"]:
+        parts.append(f"LP {fmt_hz(eq['lp']['f'])}/{eq['lp']['slope']}")
+    n = eq.get("layout", 0)
+    active = sum(abs(b["g"]) >= 0.05 for b in eq["bands"])
+    if n:
+        parts.append(f"{n}-band" + (f" ({active} set)" if active else " (all 0 dB)"))
+    elif eq["bands"]:
+        parts.append(f"{len(eq['bands'])} band{'s' if len(eq['bands']) > 1 else ''}")
+    return " · ".join(parts) or "flat"
+
+
+def fmt_hz(f):
+    return f"{f / 1000:.2f} kHz".replace(".00 ", " ") if f >= 1000 else f"{f:.0f} Hz"

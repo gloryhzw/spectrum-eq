@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# personal / machine-specific state (never publish)
+spectrum_state.json
+eq_presets.json
+apo/state.json
+apo/backup_fx_*.reg
+
+# logs
+*.log
+
+# build output (rebuild with apo\build.cmd)
+apo/*.dll
+apo/*.exe
+apo/*.lib
+apo/*.pdb
+
+# local media (copyrighted - never publish)
+music/
+*.flac
+*.wav
+*.mp3

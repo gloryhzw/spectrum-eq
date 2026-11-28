@@ -1,0 +1,239 @@
+# AudioFilter EQ
+
+A system-wide equalizer for Windows, built from scratch: a small **audio plug-in (APO) that runs inside the
+Windows audio engine**, and a **live spectrum analyzer** you edit the EQ on with the mouse.
+
+Everything you hear through the selected output device - games, browser, music players - passes through it.
+Changes are heard within ~50 ms, the plug-in costs ~0.1 % of one CPU core, and bypass costs nothing.
+
+- **EQ engine** (`apo/`): C++ DLL loaded by `audiodg.exe`. High-pass / low-pass (Butterworth, 12-48 dB/oct),
+  up to 24 parametric bands (peak, low shelf, high shelf) or a 3/5/10/15/31-band graphic layout, preamp,
+  bypass. Click-free changes (crossfade), never allocates or blocks on the audio thread.
+- **Spectrum + EQ app** (`spectrum.py`): WASAPI loopback spectrum (what Windows actually plays, *after* the
+  EQ) with the EQ curve on top. Drag bands, presets, A/B bypass, install/uninstall the engine from the menu.
+  CPU or GPU (OpenGL) renderer.
+- **HP filter player** (`hp_player.py`): stand-alone file player with a live, optionally signal-dependent
+  high-pass filter (the original experiment this grew from).
+
+> Windows only. The engine is unsigned and registers itself as a system effect (admin rights, UAC prompt).
+> Read [Safety](#safety--uninstall) first.
+
+![Spectrum with a parametric EQ: high-pass, low shelf, two cuts, high shelf](docs/screenshots/main.png)
+
+| 31-band graphic EQ | Line view, band-count picker | Menu |
+|---|---|---|
+| ![31-band](docs/screenshots/graphic31.png) | ![line view](docs/screenshots/line.png) | ![menu](docs/screenshots/menu.png) |
+
+<sub>Screenshots are generated headlessly from synthetic audio: `python tests\make_screenshots.py`.</sub>
+
+---
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Using the app](#using-the-app)
+- [The EQ file](#the-eq-file)
+- [How it works](#how-it-works)
+- [Building the engine](#building-the-engine)
+- [Tests](#tests)
+- [Performance](#performance)
+- [Safety / uninstall](#safety--uninstall)
+- [Project layout](#project-layout)
+- [Known limitations](#known-limitations)
+
+---
+
+## Quick start
+
+Requirements: Windows 10/11 x64, Python 3.11+, an output device that uses the normal Windows audio path
+(shared mode).
+
+```bat
+pip install -r requirements.txt
+python spectrum.py
+```
+
+The spectrum works right away. The EQ needs its engine:
+
+1. In the app click **Install EQ engine** (or Menu > EQ > Install). Approve the UAC prompt.
+   Windows audio restarts for ~2 s. If the output device fails to come back, the install
+   **rolls itself back automatically**.
+2. Drag the EQ, pick a preset (keys **1-9**), press **B** to compare with / without.
+
+The engine attaches to your **current default playback device** (updates stay on the device it was
+installed on). To use another device, set it as the Windows default before installing, or see
+[apo/README.md](apo/README.md).
+
+## Using the app
+
+Everything is in the **Menu** (button bottom-left, right-click on empty space, or **F10**). Every menu item
+shows its shortcut.
+
+| Mouse | |
+|---|---|
+| Drag a dot | band frequency + gain (Shift = fine). Fixed layouts: gain only |
+| Drag HP / LP square | high-pass / low-pass cutoff (turns it on) |
+| Wheel on a dot / square | Q of a band / slope of HP-LP (12, 24, 36, 48 dB/oct) |
+| Double-click empty space | new band (parametric mode) |
+| Double-click a dot | peak / low shelf / high shelf (fixed layouts: back to 0 dB) |
+| Right-click a dot / square | delete band / HP-LP off (fixed layouts: 0 dB) |
+| Right-click empty space | context menu |
+
+| Key | | Key | |
+|---|---|---|---|
+| **B** | bypass the EQ (instant A/B) | **Space** | freeze the display |
+| **0** | reset to flat (again within 6 s = undo) | **C** | channel: mix / left / right |
+| **N** | number of bands: parametric, 3, 5, 10, 15, 31 | **R** | resolution 1/3, 1/6, 1/12 octave |
+| **1-9** | load preset (**Ctrl+1-9** save) | **M** | bars / line |
+| **A** | auto preamp (never clips) | **P** | peak hold |
+| **[ ]** | manual preamp -/+ 0.5 dB | **V** | frame rate 60 / 30 / 15 fps |
+| **E** | show / hide the EQ curve (keeps working) | **G** | renderer GPU / CPU |
+| **Tab, arrows, , .** | select / nudge freq, gain, Q | **F** | full screen (borderless) |
+| **T, Del** | band type / delete | **H, F1** | help |
+
+- **Band layouts.** *Parametric*: place up to 24 bands anywhere. *3 / 5 / 10 / 15 / 31 bands*: fixed
+  standard frequencies (bass-mid-treble, 2, 1, 2/3, 1/3 octave), drag up/down only. Switching layout fits
+  the new bands to your current curve (within 0.25 dB at every band centre) - nothing you hear jumps.
+- **Presets**: 1 Flat, 2 HP 45 Hz, 3 Bass +, 4 Vocal, 5 Night; your own in `eq_presets.json`.
+- **Status line** shows the EQ, the preamp and `· live` once the engine has loaded the change.
+- Settings, window size / position, renderer and frame rate are remembered (`spectrum_state.json`).
+
+## The EQ file
+
+The app and the engine talk through one text file, `C:\ProgramData\AudioFilterEQ\eq.txt`. The engine
+re-reads it within ~50 ms of a change, so you can also edit it by hand (the app picks hand edits up too):
+
+```
+bypass 0
+autopreamp 1          # app only: preamp follows the curve so boosts never clip
+layout 0              # app only: 0 = parametric, else 3/5/10/15/31
+preamp -4.00          # dB
+hp 45.0 24            # high-pass: Hz, slope dB/oct (12/24/36/48); "hpoff ..." = off, kept for later
+lpoff 16000.0 24      # low-pass off
+peak 1000.0 3.00 1.414        # Hz, gain dB, Q
+lowshelf 100.0 4.00 0.707
+highshelf 8000.0 -2.00 0.707
+```
+
+Lines the engine doesn't know (`autopreamp`, `layout`, `hpoff`, `lpoff`, comments) are ignored by it.
+0 dB bands are skipped and cost nothing.
+
+## How it works
+
+```
+ any app ──► Windows audio engine (audiodg.exe) ──► [ afx_apo.dll : EQ ] ──► DAC
+                                   ▲                         │
+                    eq.txt ────────┘ (watcher thread)        └─► WASAPI loopback ──► spectrum.py
+                       ▲                                                          (bars = sound after EQ)
+                       └──────────── spectrum.py writes it when you edit
+```
+
+- **Engine**: an APO (Audio Processing Object) COM DLL registered as the endpoint's *mode effect* (MFX).
+  A watcher thread parses `eq.txt`, designs the biquads (RBJ cookbook, Butterworth sections for HP/LP) and
+  hands a new filter chain to the audio thread with an atomic pointer swap; the audio thread crossfades old →
+  new over one buffer. Details, gotchas and registry layout: [apo/README.md](apo/README.md).
+- **App**: `eq_core.py` (EQ model, same maths as the DLL, file format, layout fitting, presets),
+  `eq_ui.py` (EQ editing layer), `menu_ui.py` (menus), `gpu_render.py` (OpenGL renderer), `spectrum.py`
+  (capture, analysis, window, both renderers).
+- **Analysis**: 8192-point Hann FFT, bands anchored at 1 kHz (1/3, 1/6, 1/12 octave), each band shows its
+  strongest bin so a tone reads its true dBFS level; instant rise, 40 dB/s fall, 0.8 s peak hold.
+- **Renderers**: *CPU* draws everything with pygame every frame. *GPU* (moderngl, OpenGL 3.3) draws the
+  bars / line / peaks on the GPU; the text and UI are drawn by pygame into a layer that is only re-uploaded
+  when it changes (live numbers: a small strip, at most 10×/s). If the GPU path fails it falls back to CPU
+  and remembers that.
+- **Resilience**: the loopback capture reconnects by itself after an engine install or a Windows audio
+  restart (PortAudio must be fully terminated to re-enumerate devices); at rest (silent, nothing changing)
+  no frames are drawn at all.
+
+## Building the engine
+
+No Visual Studio needed - the build uses the `ziglang` pip package (clang + mingw headers):
+
+```bat
+pip install ziglang
+apo\build.cmd            :: normal build  (log level 1: errors, lock/unlock, config loads)
+apo\build.cmd debug      :: + every COM call, format check and interface query in the log
+apo\build.cmd quiet      :: errors only
+```
+
+Log lines above the chosen level are removed at compile time. The prebuilt `afx_apo.dll` is not in the
+repository; build it, then install from the app (**Update engine** appears whenever the built DLL differs
+from the installed one).
+
+## Tests
+
+```bat
+run_tests.cmd
+```
+
+37 tests, ~30 s, **headless**: no window appears (SDL dummy driver; the GPU renderer draws into an
+off-screen OpenGL buffer), the real EQ file and settings are never touched (temporary copies), the engine
+state is faked (no UAC, no audio restart). Screenshots go to `%TEMP%\afx_ui_shots`.
+
+| File | What |
+|---|---|
+| `tests/test_eq_core.py` | EQ maths vs scipy, file round-trip, layout fitting accuracy, auto preamp |
+| `tests/test_apo_offline.py` | the DLL loaded in `apo/test_host.exe`: accuracy (0.000 dB vs scipy), bypass, CPU cost, click-free live changes, COM aggregation |
+| `tests/test_ui.py` | editing, reset/undo, presets, hand-edited file reload, locked without engine, engine button states, band picker, menus, 3 window sizes |
+| `tests/test_gpu.py` | GPU picture == CPU picture (pixel compare), switching, fallback on failure, real (hidden) OpenGL window resize / re-create |
+| `tests/test_phase1.py` | optimisations don't change results: band levels vs the original loop, ring buffer order, no needless uploads |
+
+Tools: `tests/perf.py` (CPU table per renderer × frame rate, real hidden window), `tests/profile_frame.py`
+(cProfile of the running app), `tests/floor.py` (cost of an empty pygame loop + capture),
+`tests/make_screenshots.py` (the README pictures),
+`apo/verify_live.py` (plays a quiet test tone and checks the engine through loopback - audible).
+
+Not covered automatically: the real install with UAC, the reconnect after an actual audio-service restart,
+and listening.
+
+## Performance
+
+Spectrum window, % of **one** CPU core (Ryzen 9 7950X3D, RTX 5090, 1407×840, music playing),
+`python tests\perf.py`:
+
+| Renderer | 60 fps | 30 fps (default) | 15 fps | at rest (silent) |
+|---|---|---|---|---|
+| GPU (default) | 4.9 % | 3.1 % | 1.8-2.7 % | 0.3-1 % |
+| CPU | 26-28 % | 13-15 % | 7 % | 0.3-1.3 % |
+
+Engine (`afx_apo.dll`, per 10 ms stereo buffer at 48 kHz): bypass / flat 0.02 µs (0.0003 % of a core),
+one band 2 µs, HP48 + LP48 + 10 bands 40 µs (0.4 %).
+
+## Safety / uninstall
+
+- The engine changes, for one playback endpoint: its `FxProperties` (mode-effect slot + "enhancements on"),
+  a COM registration, `HKLM\...\Audio\DisableProtectedAudioDG = 1` (lets audiodg load an unsigned APO, as
+  Equalizer APO does) and files in `C:\Program Files\AudioFilterEQ` / `C:\ProgramData\AudioFilterEQ`.
+  The original values are recorded in `apo/state.json` and a `.reg` backup before anything is changed.
+- **Uninstall**: Menu > EQ > Uninstall, or run `apo\uninstall.ps1` (works even if the app won't start).
+  It restores the recorded values exactly.
+- Installs from the app use `apo\try_apo.ps1`: install → check the device can still open a stream →
+  automatic uninstall if not.
+- Exclusive-mode / ASIO playback bypasses all Windows effects, including this one.
+
+## Project layout
+
+```
+spectrum.py        app: capture, analysis, window, CPU + GPU rendering, menus, settings
+eq_core.py         EQ model, filter maths (same as the DLL), eq.txt format, layouts, presets
+eq_ui.py           EQ editing layer (curve, handles, buttons, engine install/uninstall)
+menu_ui.py         dropdown / context menus with submenus
+gpu_render.py      OpenGL renderer (moderngl)
+hp_player.py       stand-alone file player with a live high-pass filter
+apo/               the engine: C++ source, build, install / uninstall / trial scripts, offline test host
+tests/             pytest suite + perf / profiling tools
+run_tests.cmd      runs everything
+```
+
+## Known limitations
+
+- One output device at a time (the default playback device at install time, or `-Endpoint`).
+- Same EQ on all channels; no per-channel EQ, no FIR / convolution, no room-correction measurement yet.
+- Unsigned DLL: needs `DisableProtectedAudioDG`, like other third-party APOs that aren't driver-signed.
+- Developed and measured on one machine (Windows 11 build 26300, a USB DAC using the inbox USB Audio 2.0
+  driver). Devices whose drivers already have their own effects in the MFX slot are refused by the
+  installer rather than chained; `-Slot` can pick another slot.
+
+## License
+
+[MIT](LICENSE)

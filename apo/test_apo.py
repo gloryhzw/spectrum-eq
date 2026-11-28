@@ -1,0 +1,79 @@
+"""Offline test of afx_apo.dll via test_host.exe: measured gain vs. the exact design maths."""
+import os, subprocess, sys, tempfile
+import numpy as np
+from scipy import signal
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FS = 48000
+tmp = tempfile.mkdtemp(prefix="afx_test_")
+CFG, LOG = os.path.join(tmp, "eq.txt"), os.path.join(tmp, "apo.log")
+
+
+def host(*args):
+    r = subprocess.run([os.path.join(HERE, "test_host.exe"), os.path.join(HERE, "afx_apo.dll"), CFG, LOG, *args],
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        sys.exit(f"host failed: {r.stdout}{r.stderr}")
+    return r.stdout, r.stderr
+
+
+def rbj(kind, f, g, q):
+    w0 = 2 * np.pi * f / FS; cw, sw = np.cos(w0), np.sin(w0); al = sw / (2 * q)
+    A = 10 ** (g / 40); sA = np.sqrt(A)
+    if kind == "peak":
+        b = [1 + al * A, -2 * cw, 1 - al * A]; a = [1 + al / A, -2 * cw, 1 - al / A]
+    elif kind == "lowshelf":
+        b = [A * ((A + 1) - (A - 1) * cw + 2 * sA * al), 2 * A * ((A - 1) - (A + 1) * cw), A * ((A + 1) - (A - 1) * cw - 2 * sA * al)]
+        a = [(A + 1) + (A - 1) * cw + 2 * sA * al, -2 * ((A - 1) + (A + 1) * cw), (A + 1) + (A - 1) * cw - 2 * sA * al]
+    elif kind == "highshelf":
+        b = [A * ((A + 1) + (A - 1) * cw + 2 * sA * al), -2 * A * ((A - 1) + (A + 1) * cw), A * ((A + 1) + (A - 1) * cw - 2 * sA * al)]
+        a = [(A + 1) - (A - 1) * cw + 2 * sA * al, 2 * ((A - 1) - (A + 1) * cw), (A + 1) - (A - 1) * cw - 2 * sA * al]
+    return np.hstack([np.array(b) / a[0], np.array(a) / a[0]])
+
+
+def expected(cfg_lines, freqs):
+    sos, gain = [], 0.0
+    for ln in cfg_lines:
+        t = ln.split()
+        if t[0] == "preamp": gain = float(t[1])
+        elif t[0] in ("hp", "lp"):
+            order = int(t[2]) // 6
+            if order >= 2:
+                sos.append(signal.butter(order, float(t[1]), "highpass" if t[0] == "hp" else "lowpass", fs=FS, output="sos"))
+        else:
+            sos.append(rbj(t[0], float(t[1]), float(t[2]), float(t[3]))[None, :])
+    h = np.ones(len(freqs), complex)
+    if sos:
+        _, h = signal.sosfreqz(np.vstack(sos), worN=np.array(freqs), fs=FS)
+    return 20 * np.log10(np.abs(h)) + gain
+
+
+CASES = {
+    "HP 45 Hz 24 dB/oct": ["hp 45 24"],
+    "HP 45 Hz 12 + LP 15 kHz 48": ["hp 45 12", "lp 15000 48"],
+    "EQ mix + preamp": ["preamp -6", "lowshelf 100 6 0.707", "peak 1000 -4 2", "highshelf 8000 3 0.707", "peak 3500 5 4"],
+}
+FREQS = [20, 30, 45, 60, 100, 250, 1000, 3500, 8000, 12000, 15000, 18000]
+
+worst_all = 0
+for name, lines in CASES.items():
+    open(CFG, "w").write("\n".join(lines) + "\n")
+    out, err = host("sweep", *map(str, FREQS))
+    meas = np.array([float(l.split()[1]) for l in out.split("\n") if l.strip()])
+    exp = expected(lines, FREQS)
+    worst = np.max(np.abs(meas - exp)[exp > -60])
+    worst_all = max(worst_all, worst)
+    print(f"\n{name}: worst error {worst:.3f} dB")
+    print("   Hz   " + " ".join(f"{f:>7}" for f in FREQS))
+    print("  meas  " + " ".join(f"{v:7.2f}" for v in meas))
+    print("  exact " + " ".join(f"{v:7.2f}" for v in exp))
+
+open(CFG, "w").write("bypass 1\nhp 200 48\npreamp -10\n")
+out, _ = host("sweep", "50", "1000")
+print("\nbypass:", out.replace("\n", "  "))
+open(CFG, "w").write("hp 45 24\npeak 100 6 1\nlowshelf 60 6 0.7\nhighshelf 9000 4 0.7\npreamp -6\n")
+out, err = host("bench"); print(out.strip())
+out, err = host("switch"); print(out.strip())
+print(err.strip())
+print("\nlog:\n" + open(LOG).read()[-600:])
+print("PASS" if worst_all < 0.1 else "FAIL", f"(worst {worst_all:.3f} dB)")

@@ -35,9 +35,17 @@ PEAK_HOLD_S, PEAK_FALL_DB_S = 0.8, 20.0
 BG, GRID, TEXT, DIM = (16, 17, 20), (44, 46, 52), (220, 222, 226), (120, 124, 132)
 # AFX_STATE: settings file override (tests / perf runs must not touch your real settings)
 STATE_FILE = Path(os.environ.get("AFX_STATE") or Path(__file__).resolve().parent / "spectrum_state.json")
-HIDDEN_FLAG = pygame.HIDDEN if os.environ.get("AFX_HIDDEN") else 0     # perf runs: real window, not shown
+HIDDEN_FLAG = pygame.HIDDEN if os.environ.get("AFX_HIDDEN") else 0
+# AFX_TEST_OFFSCREEN: real-window tests park the window off-screen; it is also created hidden and turned
+# into a tool window (no taskbar button, not in Alt+Tab) then shown without activation, so a test run
+# never shows up or takes the focus from what you are doing (e.g. a game)
+APP_ID = "AudioFilterEQ.Spectrum"                     # Windows AppUserModelID (tools/make_shortcut.py uses it too)
+TEST_WINDOW = bool(os.environ.get("AFX_TEST_OFFSCREEN"))
+CREATE_FLAGS = HIDDEN_FLAG | (pygame.HIDDEN if TEST_WINDOW else 0)
+FRAMELOG = os.environ.get("AFX_FRAMELOG")                # tests: write the drawn-frame count here     # perf runs: real window, not shown
 DEFAULT_STATE = {"res_i": 1, "chan": 0, "mode_line": False, "peaks_on": True, "full": False,
-                 "size": None, "pos": None, "help_seen": False, "eq_vis": True, "fps": 30, "renderer": "gpu"}
+                 "size": None, "pos": None, "help_seen": False, "eq_vis": True, "fps": 30, "renderer": "gpu",
+                 "spectrum_on": True, "tray": True}
 HELP = [
     ("Spectrum", ""),
     ("Menu", "Everything is in the menu: Menu button, right-click or F10"),
@@ -48,6 +56,7 @@ HELP = [
     ("P", "Peak-hold markers on / off"),
     ("F", "Full screen on / off"),
     ("V", "Display speed 60 / 30 / 15 fps (10 when idle) - less CPU"),
+    ("S", "Live spectrum on / off (off: no capture at all, EQ still works)"),
     ("G", "Renderer: GPU (OpenGL) or CPU (software)"),
     ("H, F1, ?", "Show / hide this help"),
     ("Esc, Q", "Close help, or quit"),
@@ -97,16 +106,57 @@ def _hwnd():
     return wt.HWND(pygame.display.get_wm_info()["window"])
 
 
+def window_out_of_sight():
+    """True while the window is minimised or on another virtual desktop (DWM 'cloaked').
+    Covered-by-other-windows can't be detected cheaply, so that still counts as visible.
+    AFX_FORCE_OUT_OF_SIGHT=1 simulates it (perf runs use hidden windows, which must still render)."""
+    if os.environ.get("AFX_FORCE_OUT_OF_SIGHT"):
+        return True
+    if HIDDEN_FLAG or HEADLESS:
+        return False
+    try:
+        import ctypes
+        hwnd = _hwnd()
+        if ctypes.windll.user32.IsIconic(hwnd):
+            return True
+        cloaked = ctypes.c_int(0)
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)   # DWMWA_CLOAKED
+        return cloaked.value != 0
+    except Exception:
+        return False
+
+
 def window_pos():
+    """Outer top-left of the window, or None while minimised: Windows then reports (-32000, -32000),
+    and saving that put the window off-screen at the next start (bug fixed 2026-11-28)."""
     try:
         import ctypes
         import ctypes.wintypes as wt
+        hwnd = _hwnd()
+        if ctypes.windll.user32.IsIconic(hwnd):
+            return None
         r = wt.RECT()
-        if ctypes.windll.user32.GetWindowRect(_hwnd(), ctypes.byref(r)):
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r)):
             return [r.left, r.top]
     except Exception:
         pass
     return None
+
+
+def pos_on_screen(pos):
+    """True if the window's title-bar area at pos would be on some monitor."""
+    if not pos:
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        x, y = int(pos[0]), int(pos[1])
+        for px, py in ((x + 60, y + 15), (x + 200, y + 15)):
+            if ctypes.windll.user32.MonitorFromPoint(wt.POINT(px, py), 0):    # MONITOR_DEFAULTTONULL
+                return True
+        return False
+    except Exception:
+        return True                                   # can't tell: trust the saved value
 
 
 def set_window_pos(pos):
@@ -137,10 +187,62 @@ def monitor_rect():
 HEADLESS = os.environ.get("SDL_VIDEODRIVER") == "dummy"     # test suite: no window, GPU renders off-screen
 
 
+def set_window_identity():
+    """Taskbar identity on the window itself (AppUserModelID + relaunch icon / command / name). The
+    process-wide id isn't enough: Microsoft Store Python is a packaged app, and the taskbar then shows the
+    package's Python icon for every window that doesn't carry its own id. Needs pywin32; skipped without."""
+    if HEADLESS:
+        return
+    try:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+        here = Path(__file__).resolve().parent
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        st = propsys.SHGetPropertyStoreForWindow(_hwnd().value, propsys.IID_IPropertyStore)
+        val = lambda s: propsys.PROPVARIANTType(s, pythoncom.VT_LPWSTR)        # noqa: E731
+        st.SetValue(pscon.PKEY_AppUserModel_RelaunchIconResource, val(f"{here / 'spectrum.ico'},0"))
+        st.SetValue(pscon.PKEY_AppUserModel_RelaunchCommand,
+                    val(f'"{pyw if pyw.exists() else sys.executable}" "{here / "spectrum.py"}"'))
+        st.SetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource, val("Spectrum"))
+        st.SetValue(pscon.PKEY_AppUserModel_ID, val(APP_ID))   # last: the taskbar regroups on this one
+        st.Commit()
+    except Exception:
+        pass
+
+
+def show_test_window():
+    """TEST_WINDOW only: the hidden window becomes a tool window, then is shown without activation."""
+    if not TEST_WINDOW or HEADLESS:
+        return
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        h = _hwnd()
+        u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        ex = u.GetWindowLongPtrW(h.value, -20)                     # GWL_EXSTYLE
+        u.SetWindowLongPtrW(h.value, -20, (ex | 0x80) & ~0x40000)  # + WS_EX_TOOLWINDOW, - WS_EX_APPWINDOW
+        import ctypes.wintypes as wt
+
+        class WP(ctypes.Structure):
+            _fields_ = [("length", wt.UINT), ("flags", wt.UINT), ("showCmd", wt.UINT), ("ptMin", wt.POINT),
+                        ("ptMax", wt.POINT), ("rcNormal", wt.RECT)]
+        wp = WP(); wp.length = ctypes.sizeof(WP)
+        u.GetWindowPlacement(h, ctypes.byref(wp))
+        wp.flags |= 1                                              # WPF_SETMINPOSITION: a minimised tool window
+        wp.ptMin = wt.POINT(-4000, -4000)                          # would sit at the screen's bottom-left
+        wp.showCmd = 8                                             # SW_SHOWNA: shown, not activated
+        u.SetWindowPlacement(h, ctypes.byref(wp))
+    except Exception:
+        pass
+
+
 def set_full(on, size, pos, gl=False):
     """Borderless window covering the current monitor (no display-mode switch, so it always comes back).
     gl: OpenGL window for the GPU renderer."""
-    extra = ((pygame.OPENGL | pygame.DOUBLEBUF) if gl and not HEADLESS else 0) | HIDDEN_FLAG
+    extra = ((pygame.OPENGL | pygame.DOUBLEBUF) if gl and not HEADLESS else 0) | CREATE_FLAGS
     if on:
         x, y, w, h = monitor_rect()
         screen = pygame.display.set_mode((w, h), pygame.NOFRAME | extra)
@@ -149,6 +251,8 @@ def set_full(on, size, pos, gl=False):
         screen = pygame.display.set_mode(size, pygame.RESIZABLE | extra)
         if pos:
             set_window_pos(pos)
+    set_window_identity()                            # every (re)created window: own taskbar icon
+    show_test_window()
     return screen
 
 
@@ -263,6 +367,24 @@ class Capture:
                 step()
             except Exception:
                 pass
+
+
+class NoCapture:
+    """Stand-in while the live spectrum is switched off: no audio stream at all, always silent."""
+
+    def __init__(self, name, rate, ch):
+        self.name, self.rate, self.ch = name, rate, ch
+        self.zeros = np.zeros((FFT_N, ch), np.float32)
+        self.got_data, self.opened_wall = False, time.time()
+
+    def snapshot(self):
+        return self.zeros, True
+
+    def alive(self):
+        return True
+
+    def close(self):
+        pass
 
 
 def audio_engine_restarted_since(t_wall):
@@ -408,21 +530,51 @@ def main():
     except Exception:
         scale = 1.0
     st = load_state()
+    if st["pos"] and not pos_on_screen(st["pos"]) and not os.environ.get("AFX_TEST_OFFSCREEN"):
+        # off every monitor (old minimised save, unplugged screen); tests park windows off-screen on purpose
+        st["pos"] = None                             # -> let Windows place it on the main screen
     size = tuple(st["size"]) if st["size"] else (int(1100 * scale), int(560 * scale))
+    try:                                             # own taskbar button + icon, not grouped under pythonw.exe;
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)   # the shortcut carries the same id
+    except Exception:
+        pass
+    if os.environ.get("AFX_TEST_OFFSCREEN"):         # real-window tests: never take the focus from your game
+        os.environ["SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN"] = "1"
     pygame.init()
     pygame.display.set_caption(f"Spectrum - {cap.name}")
+    try:                                             # same picture as the tray icon (not Python's)
+        import tray as tray_mod
+        n = max(32, round(32 * scale))               # SM_CXICON: the taskbar's size, no scaling blur
+        pic = tray_mod.icon_rgba(n)
+        pygame.display.set_icon(pygame.image.frombuffer(pic.tobytes(), (n, n), "RGBA"))
+    except Exception:
+        tray_mod = None
     full = bool(st["full"])
     renderer = st.get("renderer") if st.get("renderer") in ("cpu", "gpu") else "gpu"
     gpu = None
     gpu_state = {"bg": None, "ui_key": None, "stats_key": None, "stats_t": 0.0}
     frame_key = [None]
+    drawn_frames = [0]
     want_gl = renderer == "gpu"
-    screen = pygame.display.set_mode(size, pygame.RESIZABLE | HIDDEN_FLAG | ((pygame.OPENGL | pygame.DOUBLEBUF) if want_gl and not HEADLESS else 0))
+    screen = pygame.display.set_mode(size, pygame.RESIZABLE | CREATE_FLAGS | ((pygame.OPENGL | pygame.DOUBLEBUF) if want_gl and not HEADLESS else 0))
     if st["pos"]:
         set_window_pos(st["pos"])                    # same outer-rectangle coordinates window_pos() saves
+    set_window_identity()                            # every (re)created window: own taskbar icon
+    show_test_window()
     if full:
         screen = set_full(True, size, st["pos"], gl=want_gl)
     pygame.key.stop_text_input()                     # keys go to the app, not to a Chinese IME composing text
+    tray = None                                      # minimise -> system tray (real windows only)
+    tray_refresh = [0.0]
+    tray_on = bool(st.get("tray", True))
+    if tray_mod is not None and not HEADLESS and not HIDDEN_FLAG:
+        test = bool(os.environ.get("AFX_TEST_OFFSCREEN"))     # tests: hidden icon, never take the focus
+        try:
+            # no wake callback: pygame must not be called from the tray thread (it corrupted memory and
+            # crashed); the loop's idle sleeps check tray.pending() every 30 ms instead
+            tray = tray_mod.Tray(f"Spectrum - {cap.name}", hidden=test, activate=not test, log=log_event)
+        except Exception as e:
+            log_event(f"tray unavailable: {e!r}")
     face = "microsoftjhengheiui" if "microsoftjhengheiui" in pygame.font.get_fonts() else "segoeui"   # has CJK
     font = pygame.font.SysFont(face, int(13 * scale))
     big = pygame.font.SysFont(face, int(15 * scale), bold=True)
@@ -436,6 +588,10 @@ def main():
     frozen = False
     show_help = not st["help_seen"]                 # first launch: show the help once
     eq_vis = bool(st["eq_vis"])
+    spectrum_on = bool(st.get("spectrum_on", True))
+    if not spectrum_on:                              # remembered as off: keep the device name / rate, close the stream
+        cap.close()
+        cap = NoCapture(cap.name, cap.rate, cap.ch)
     ed = eq_ui.EqEditor(cap.rate, scale)
     menu = menu_ui.Menu(scale)
     ed.menu = menu
@@ -488,7 +644,7 @@ def main():
                 st["pos"] = pos
             st["size"] = list(size)
         st.update(res_i=res_i, chan=chan, mode_line=mode_line, peaks_on=peaks_on, full=full, help_seen=True,
-                  eq_vis=eq_vis, fps=fps, renderer=renderer)
+                  eq_vis=eq_vis, fps=fps, renderer=renderer, spectrum_on=spectrum_on, tray=tray_on)
         new = json.dumps(st, sort_keys=True)
         if new != saved_json[0]:
             save_state(st)
@@ -518,6 +674,7 @@ def main():
     def do(cmd, arg=None):
         """Every display command, used by both the keys and the menu."""
         nonlocal running, show_help, frozen, fps, chan, mode_line, peaks_on, full, screen, eq_vis
+        nonlocal spectrum_on, cap, data_logged, shown, peak, tray_on
         if cmd == "help":
             show_help = not show_help
         elif cmd == "quit":
@@ -543,12 +700,35 @@ def main():
                 screen = set_full(full, size, st.get("pos"))
         elif cmd == "res":
             set_res(arg if arg is not None else res_i + 1)
+        elif cmd == "spectrum":
+            spectrum_on = not spectrum_on if arg is None else bool(arg)
+            if not spectrum_on and not isinstance(cap, NoCapture):
+                cap.close()                          # stream closed: no capture thread, no analysis
+                cap = NoCapture(cap.name, cap.rate, cap.ch)
+                shown = np.full(len(centers), DB_FLOOR)
+                peak = np.full(len(centers), DB_FLOOR)
+                log_event("live spectrum off")
+                ed.note("live spectrum off - the EQ keeps working (S turns it back on)")
+            elif spectrum_on and isinstance(cap, NoCapture):
+                try:
+                    cap = Capture()
+                    data_logged = False
+                    log_event(f"live spectrum on: {cap.name!r}")
+                    ed.note("live spectrum on")
+                except Exception as e:
+                    spectrum_on = False
+                    log_event(f"live spectrum: can't open capture: {e}")
+                    ed.note(f"can't open the loopback capture: {e}")
         elif cmd == "renderer":
             set_renderer(arg if arg in ("cpu", "gpu") else ("cpu" if renderer == "gpu" else "gpu"))
         elif cmd == "eqvis":
             eq_vis = not eq_vis
             ed.note("EQ curve shown" if eq_vis else "EQ curve hidden (still active)")
-        if cmd in ("fps", "chan", "line", "peaks", "full", "res", "eqvis", "renderer"):
+        elif cmd == "tray":
+            tray_on = not tray_on
+            ed.note("minimise: to the system tray (click the icon to bring it back)" if tray_on
+                    else "minimise: to the taskbar")
+        if cmd in ("fps", "chan", "line", "peaks", "full", "res", "eqvis", "renderer", "spectrum", "tray"):
             remember()
 
     def build_menu():
@@ -569,10 +749,13 @@ def main():
             {"label": "Resolution", "hint": "R", "sub": [
                 {"label": f"1/{n} octave bands", "checked": i == res_i, "action": (lambda i=i: do("res", i))}
                 for i, n in enumerate(RESOLUTIONS)]},
+            {"label": "Live spectrum", "hint": "S", "checked": spectrum_on, "action": lambda: do("spectrum")},
             {"label": "Line graph (instead of bars)", "hint": "M", "checked": mode_line, "action": lambda: do("line")},
             {"label": "Peak hold", "hint": "P", "checked": peaks_on, "action": lambda: do("peaks")},
             {"label": "Freeze", "hint": "Space", "checked": frozen, "action": lambda: do("freeze")},
             {"label": "Full screen", "hint": "F", "checked": full, "action": lambda: do("full")},
+            {"label": "Minimise to system tray", "checked": tray_on, "enabled": tray is not None,
+             "action": lambda: do("tray")},
             {"kind": "sep"},
             {"label": "Help", "hint": "H", "action": lambda: do("help")},
             {"label": "Quit", "hint": "Esc", "action": lambda: do("quit")},
@@ -622,7 +805,8 @@ def main():
                     show_help = False                       # click anywhere closes help
             elif ev.type == pygame.KEYDOWN and not show_help and ev.key not in (
                     pygame.K_h, pygame.K_F1, pygame.K_SLASH, pygame.K_ESCAPE, pygame.K_q, pygame.K_SPACE,
-                    pygame.K_c, pygame.K_m, pygame.K_p, pygame.K_f, pygame.K_r, pygame.K_v, pygame.K_g) and ev.unicode != "?":
+                    pygame.K_c, pygame.K_m, pygame.K_p, pygame.K_f, pygame.K_r, pygame.K_v, pygame.K_g,
+                    pygame.K_s) and ev.unicode != "?":
                 r = ed.handle(ev, eq_vis)
                 if r == "toggle":
                     do("eqvis")
@@ -636,16 +820,25 @@ def main():
                         do("quit")
                 else:
                     cmd = {pygame.K_SPACE: "freeze", pygame.K_v: "fps", pygame.K_c: "chan", pygame.K_m: "line",
-                           pygame.K_p: "peaks", pygame.K_f: "full", pygame.K_r: "res", pygame.K_g: "renderer"}.get(ev.key)
+                           pygame.K_p: "peaks", pygame.K_f: "full", pygame.K_r: "res", pygame.K_g: "renderer", pygame.K_s: "spectrum"}.get(ev.key)
                     if cmd:
                         do(cmd)
         now = time.perf_counter()
         dt, last = now - last, now
+        tray_refresh_due = False
+        if tray is not None and tray.run_commands():     # presets / bypass chosen in the tray menu
+            tray_refresh_due = True
         ed.tick(now)
+        if tray is not None and tray.shown and (tray_refresh_due or now - tray_refresh[0] > 0.5):
+            tray_refresh[0] = now                    # menu + tooltip follow the EQ while in the tray
+            tray.set_menu(ed.tray_items())
+            tray.set_tip(ed.tray_tip())
         # Loopback watchdog: reconnect after an engine install/update, a Windows audio-service restart
         # (seen in the plug-in log) or a stream that died. At most one attempt every 3 s.
         reason = None
-        if ed.engine_changed and not ed.job_running():
+        if not spectrum_on:
+            ed.engine_changed = False                # the stream is closed on purpose
+        elif ed.engine_changed and not ed.job_running():
             reason = "engine install/uninstall"
         elif now - last_watch > 1.0:
             last_watch = now
@@ -685,12 +878,52 @@ def main():
             last_save = now
             remember(quiet=True)
 
+        # minimised / on another desktop: no analysis, no drawing - sleep until restored (checked 4x/s;
+        # input or restore events wake it at once). Capture, EQ file sync and the watchdog keep running.
+        if tray is not None and tray.shown and not window_out_of_sight():
+            tray.hide()                              # came back some other way: no stale icon
+        if window_out_of_sight():                    # (events were handled above; nothing to draw)
+            if tray is not None and tray_on:
+                try:
+                    h = _hwnd()
+                    u = ctypes.windll.user32
+                    # minimised (not just on another desktop) and still on the taskbar. Checked every pass:
+                    # a minimise still in progress can show the window again right after it was hidden.
+                    if u.IsIconic(h) and u.IsWindowVisible(h):
+                        if not tray.shown:
+                            log_event("minimised to the tray")
+                            tray.set_menu(ed.tray_items())
+                            tray.set_tip(ed.tray_tip())
+                        tray.show(h)                 # hide the taskbar button, icon in the tray
+                except Exception as e:
+                    log_event(f"tray: {e!r}")
+            if perf_run is not None:
+                perf_run["frames"] = perf_run.get("frames", 0) + (1 if perf_run.get("t0") is not None else 0)
+                perf_run["out_of_sight"] = perf_run.get("out_of_sight", 0) + 1
+            for _ in range(8):
+                time.sleep(0.03)
+                if pygame.event.peek() or (tray is not None and tray.pending()):
+                    break
+            last = time.perf_counter()               # no huge dt on restore
+            frame_key[0] = None                      # restore: redraw everything
+            gpu_state.update(ui_key=None, stats_key=None)
+            if perf_run and perf_run.get("t0") is None and time.perf_counter() - perf_run["start"] > 2.0:
+                perf_run.update(t0=time.perf_counter(), c0=time.process_time(), frames=0)
+            elif perf_run and perf_run.get("t0") is not None and time.perf_counter() - perf_run["t0"] >= perf_run["secs"]:
+                wall = time.perf_counter() - perf_run["t0"]
+                Path(perf_run["out"]).write_text(json.dumps({
+                    "renderer": "gpu" if gpu is not None else "cpu", "fps_setting": fps,
+                    "cpu_pct": 100 * (time.process_time() - perf_run["c0"]) / wall,
+                    "fps_real": perf_run["frames"] / wall, "playing": None, "out_of_sight": True}))
+                running = False
+            continue
+
         buf, silent = cap.snapshot()
         if not data_logged and cap.got_data:
             data_logged = True
             log_event("loopback data flowing again")
         x = buf.mean(axis=1) if chan == 0 else buf[:, min(chan - 1, cap.ch - 1)]
-        if not frozen:
+        if not frozen and spectrum_on:
             db = np.clip(spectrum_db(x, window, wsum, idx, freqs, centers), DB_FLOOR, DB_TOP)
             shown = np.maximum(db, shown - RELEASE_DB_S * dt)              # instant rise, steady fall
             hit = shown >= peak
@@ -717,7 +950,7 @@ def main():
         gap_lv, gap_f = 6 * scale, 22 * scale
         # each field = label + fixed-width value slot, so the numbers never move while they change
         fw = [font.size(lab)[0] + gap_lv + big.size(widest)[0] for lab, _, widest in fields]
-        tag_w = max(big.size("FROZEN")[0], big.size("silent")[0])
+        tag_w = max(big.size("FROZEN")[0], big.size("silent")[0], big.size("spectrum off")[0])
         avail = W - L - R
         line_h = big.get_height() + 4 * scale
         top_pad = 10 * scale
@@ -817,7 +1050,8 @@ def main():
                     surf.blit(tl, (x - tl.get_width(), y + (big.get_height() - font.get_height()) / 2))
                     x -= tl.get_width() + gap_f
                 if r_i == 0 and (frozen or silent):
-                    tag = big.render("FROZEN" if frozen else "silent", True, (235, 190, 60) if frozen else DIM)
+                    tag = big.render("FROZEN" if frozen else "silent" if spectrum_on else "spectrum off", True,
+                                     (235, 190, 60) if frozen else DIM)
                     surf.blit(tag, (x - tag.get_width(), y))
 
         def draw_ui(surf, stats=True):               # header, EQ, buttons, bottom bar, help, menus
@@ -861,7 +1095,7 @@ def main():
                 draw_help(surf, font, big, scale)
             menu.draw(surf, font)                       # menus on top of everything
 
-        stats_key = (tuple(v for _, v, _ in fields), frozen, silent, tuple(stats_rect))
+        stats_key = (tuple(v for _, v, _ in fields), frozen, silent, spectrum_on, tuple(stats_rect))
         ui_key = (W, H, T, L, R, B, head_rows[0], one_row, len(stat_rows), frozen, silent, eq_vis, show_help,
                   now - toast[0] < 1.2, menu.ui_key(), ed.ui_key())
         if not silent:
@@ -896,7 +1130,8 @@ def main():
                     gpu_state["stats_key"], gpu_state["stats_t"] = stats_key, now
                 gpu.begin((W, H), BG)
                 gpu.draw_texture("bg")
-                gpu_spectrum(gpu, np.asarray(centers), shown, peak, fx, fy, L, R, W, T, ph, mode_line, peaks_on, scale)
+                if spectrum_on:
+                    gpu_spectrum(gpu, np.asarray(centers), shown, peak, fx, fy, L, R, W, T, ph, mode_line, peaks_on, scale)
                 gpu.draw_texture("ui")
                 gpu.draw_texture("stats", stats_rect)
                 gpu.present(screen)
@@ -905,10 +1140,15 @@ def main():
                 set_renderer("cpu", note=f"GPU renderer failed ({e.__class__.__name__}) - using CPU")
         else:
             draw_bg(screen)
-            draw_spectrum(screen)
+            if spectrum_on:
+                draw_spectrum(screen)
             draw_ui(screen)
         if gpu is None and not skip:
             pygame.display.flip()
+        if FRAMELOG and not skip:                    # tests: frames actually drawn (AFX_FRAMELOG)
+            drawn_frames[0] += 1
+            if drawn_frames[0] % 5 == 0:
+                Path(FRAMELOG).write_text(str(drawn_frames[0]))
         # pace: full speed while sound plays or you interact; 10 fps while bars fall after the sound stops;
         # at rest, sleep until input arrives (checks every 250 ms for files / engine / messages)
         if busy:
@@ -920,7 +1160,7 @@ def main():
             # and still react to input within 30 ms
             for _ in range(8):                       # up to ~250 ms
                 time.sleep(0.03)
-                if pygame.event.peek():
+                if pygame.event.peek() or (tray is not None and tray.pending()):
                     if perf_run is not None:
                         perf_run["woken"] = perf_run.get("woken", 0) + 1
                     break
@@ -943,6 +1183,8 @@ def main():
 
     remember()
     cap.close()
+    if tray is not None:
+        tray.close()                                 # no ghost icon left in the tray
     if gpu is not None:
         gpu.release()
     pygame.quit()

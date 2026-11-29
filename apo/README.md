@@ -73,3 +73,21 @@ Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\R
 (`AFX_LOG_LEVEL`, set by `build.cmd`): 0 errors, 1 + lock/unlock/config loads/DLL load (default; the app's
 `· live` indicator reads the config-loaded line), 2 + every COM call, interface query, format check.
 Nothing is ever logged on the audio thread.
+
+## Clip statistics (`stats.txt`)
+
+While the EQ is active the audio thread counts samples over full scale before and after the EQ (one
+read-only pass each, ~0.5 µs per 10 ms buffer). The watcher thread writes them next to `eq.txt` at each
+stream start and then at most once a second, only when they change (atomic replace):
+
+```
+lock 1795932095716     # unix ms of the stream start (counts restart with each stream)
+oversout 840           # samples > 0 dBFS after the EQ
+oversin 0              # samples already > 0 dBFS before it
+peakout 0.00           # highest level after the EQ, dBFS
+rate 48000
+channels 2
+```
+
+The EQ config is read in `LockForProcess`, so the first buffer of every stream (e.g. play after pause)
+is already filtered; the watcher only picks up later changes.

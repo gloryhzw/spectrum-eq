@@ -31,6 +31,11 @@ class EqEditor:
         self.engine_changed = False   # tells spectrum.py to reopen its capture (audio service restarted)
         self.confirm_t = 0.0       # "Uninstall? click again" window
         self.presets = E.load_presets()
+        self.presets_ver = 0       # bumped on save / reload: the current-preset match is cached by it
+        self.presets_mtime = self._presets_mtime()
+        self.clip = {"lock": None, "hist": [], "recent": 0, "peak": None, "src": 0, "t": 0.0, "mtime": None,
+                     "stats": None, "start": time.time()}
+        self.loaded_slot = None    # last preset loaded / saved here: shown as '(edited)' once changed
         self.sel = None            # 'hp' | 'lp' | band index
         self.hover = None
         self.drag = None           # (id, start_mouse, start_values)
@@ -41,7 +46,7 @@ class EqEditor:
         self.last_check = 0.0
         self.last_click = (None, 0.0)
         self.geom = None           # (L, T, pw, ph) from the last draw
-        self.eq.setdefault("layout", 0)
+        self.eq.setdefault("layout", 0); self.eq.setdefault("match", False)
         self.msg, self.msg_t = "", 0.0
         self.buttons = []          # [(rect, action)] from the last draw: Bands / Reset buttons
         self.menu = None           # menu_ui.Menu shared with spectrum.py (set by it)
@@ -177,9 +182,39 @@ class EqEditor:
             self.note(f"preset {slot} is empty (Ctrl+{slot} saves the current EQ there)")
             return
         self.eq = copy.deepcopy(p["eq"])
-        self.eq.setdefault("layout", 0)
+        self.eq.setdefault("layout", 0); self.eq.setdefault("match", False)
         self.sel = None
+        self.loaded_slot = str(slot)
         self.changed(f"preset {slot}: {p['name']}")
+
+    @staticmethod
+    def _norm(eq):
+        """What a preset is about, as the file stores it (rounded like eq.txt, so an EQ read back from the
+        file after a restart still matches); bypass is a switch, not part of the sound settings."""
+        d = E.parse(E.to_text({**eq, "bypass": False, "match": False}))
+        return repr({k: v for k, v in sorted(d.items()) if k not in ("bypass", "match")})
+
+    def current_preset(self):
+        """(slot, name, edited) of the preset in use, or None. A preset is in use when the EQ equals it;
+        the last one loaded, changed since, is 'edited'. Cached: only re-checked when the EQ changes."""
+        def find():
+            mine = self._norm(self.eq)
+            same = [k for k, p in self.presets.items() if self._norm(p["eq"]) == mine]
+            if same:
+                k = self.loaded_slot if self.loaded_slot in same else sorted(same, key=int)[0]
+                return k, self.presets[k]["name"], False
+            if self.loaded_slot in self.presets:
+                return self.loaded_slot, self.presets[self.loaded_slot]["name"], True
+            return None
+        return self.memo("preset", (repr(self.eq), self.loaded_slot, self.presets_ver), find)
+
+    def preset_label(self):
+        cur = self.current_preset()
+        if not cur:
+            return ""
+        k, name, edited = cur
+        named = name and name != f"Preset {k}"            # unnamed slots: just the number
+        return f"preset {k}" + (f" {name}" if named else "") + (" (edited)" if edited else "")
 
     UNDO_S = 6.0
 
@@ -310,6 +345,32 @@ class EqEditor:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def toggle_bypass(self):
+        self.eq["bypass"] = not self.eq["bypass"]
+        self.changed("EQ bypassed" if self.eq["bypass"] else "EQ on")
+
+    def tray_items(self):
+        """Tray menu (window minimised to the tray): the presets and bypass, nothing that needs the window."""
+        if not self.installed:
+            return [{"label": "EQ engine not installed (open Spectrum)", "enabled": False}]
+        ok = not self.job_running()
+        cur = self.current_preset()
+        items = [{"label": f"{k}  {p['name']}" + ("  (edited)" if cur and cur[0] == k and cur[2] else ""),
+                  "checked": bool(cur and cur[0] == k), "enabled": ok,
+                  "action": (lambda k=k: self.load_preset(int(k)))}
+                 for k, p in sorted(self.presets.items(), key=lambda kv: int(kv[0]))]
+        items += [{"kind": "sep"},
+                  {"label": "Bypass EQ", "checked": self.eq["bypass"], "enabled": ok, "action": self.toggle_bypass}]
+        return items
+
+    def tray_tip(self):
+        """One-line state for the tray icon's tooltip."""
+        if not self.installed:
+            return "Spectrum - EQ engine not installed"
+        clip = self.clip_label()
+        state = "EQ BYPASS" if self.eq["bypass"] else (self.preset_label() or E.describe(self.eq))
+        return f"Spectrum - {state}" + (f"\n{clip}" if clip else "")
+
     def menu_items(self, eq_vis, toggle_vis):
         """EQ part of the main menu."""
         ok = self.installed and not self.job_running()
@@ -328,17 +389,23 @@ class EqEditor:
             items += eng
         presets = self.presets
 
+        cur = self.current_preset()
+
         def load_items():
-            return [{"label": f"{k}  {presets[str(k)]['name']}" if str(k) in presets else f"{k}  (empty)", "hint": str(k),
+            return [{"label": (f"{k}  {presets[str(k)]['name']}" + ("  (edited)" if cur and cur[0] == str(k) and cur[2] else ""))
+                     if str(k) in presets else f"{k}  (empty)", "hint": str(k),
+                     "checked": bool(cur and cur[0] == str(k)),
                      "enabled": str(k) in presets, "action": (lambda k=k: self.load_preset(k))} for k in range(1, 10)]
 
         def save_items():
             return [{"label": f"{k}  " + (f"replace '{presets[str(k)]['name']}'" if str(k) in presets else "(empty)"),
                      "hint": f"Ctrl+{k}", "action": (lambda k=k: self.save_preset(k))} for k in range(1, 10)]
 
-        def bypass():
-            self.eq["bypass"] = not self.eq["bypass"]
-            self.changed("EQ bypassed" if self.eq["bypass"] else "EQ on")
+        bypass = self.toggle_bypass
+
+        def match():
+            self.eq["match"] = not self.eq.get("match", False)
+            self.changed("bypass keeps the EQ's loudness" if self.eq["match"] else "pure bypass: raw sound and level")
 
         def auto():
             self.eq["auto"] = not self.eq["auto"]
@@ -348,6 +415,8 @@ class EqEditor:
 
         items += [
             {"label": "Bypass EQ", "hint": "B", "checked": self.eq["bypass"], "enabled": ok, "action": bypass},
+            {"label": "Level-matched bypass (off = pure bypass)", "checked": self.eq.get("match", False), "enabled": ok,
+             "action": match},
             {"label": "Undo" if self.undo_open() else "Reset to flat", "hint": "0", "enabled": ok, "action": self.reset},
             {"label": "Bands", "sub": self.band_items, "enabled": ok},
             {"label": "Load preset", "sub": load_items, "enabled": ok},
@@ -396,9 +465,19 @@ class EqEditor:
             x = rect.right + 6 * s
         return x - x0
 
+    @staticmethod
+    def _presets_mtime():
+        try:
+            return E.PRESET_FILE.stat().st_mtime
+        except OSError:
+            return None
+
     def save_preset(self, slot):
         try:
             self.presets = E.save_preset(slot, self.eq)
+            self.presets_mtime = self._presets_mtime()
+            self.presets_ver += 1
+            self.loaded_slot = str(slot)
             self.note(f"saved as preset {slot}")
         except OSError as e:
             self.note(f"couldn't save preset: {e}")
@@ -575,7 +654,49 @@ class EqEditor:
         except OSError:
             return 0.0
 
+    CLIP_WINDOW_S = 60
+
+    def clip_tick(self):
+        """Clip meter: samples over 0 dBFS after the EQ in the last minute, from the engine's stats.txt
+        (checked once a second; the file only changes while something clips)."""
+        c = self.clip
+        wall = time.time()
+        if wall - c["t"] < 1.0:
+            return
+        c["t"] = wall
+        try:
+            m = E.CFG_PATH.with_name("stats.txt").stat().st_mtime
+        except OSError:
+            m = None
+        if m != c["mtime"]:
+            c["mtime"], c["stats"] = m, E.read_stats()
+        st = c["stats"]
+        if not st:
+            c["recent"] = 0
+            return
+        if st["lock"] != c["lock"]:                     # a new stream: its counts start at 0
+            c["lock"] = st["lock"]
+            started = st["lock"] / 1000
+            c["hist"] = [(started, 0, 0)] if started >= c["start"] - 1 else []
+        c["hist"].append((wall, st["oversout"], st["oversin"]))
+        old = [h for h in c["hist"] if h[0] <= wall - self.CLIP_WINDOW_S]
+        base = old[-1] if old else c["hist"][0]          # the count a minute ago (or when we first saw it)
+        c["hist"] = ([old[-1]] if old else []) + [h for h in c["hist"] if h[0] > wall - self.CLIP_WINDOW_S]
+        c["recent"] = st["oversout"] - base[1]
+        c["src"] = st["oversin"] - base[2]
+        c["peak"] = st["peakout"]
+
+    def clip_label(self):
+        c = self.clip
+        if c["recent"] <= 0:
+            return ""
+        src = "  (source already over)" if c["src"] >= c["recent"] else ""
+        pk = c["peak"] or 0.0                        # how far over 0 dBFS the highest peak went
+        over = "< 0.01 dB" if pk < 0.01 else f"{pk:.2f} dB" if pk < 1 else f"{pk:.1f} dB"
+        return f"CLIPPING {c['recent']}x in 1 min, peak {over} over{src}"
+
     def tick(self, now):
+        self.clip_tick()
         if self.dirty and now - self.last_write > 0.03:          # ~30 writes/s max while dragging
             if E.save(self.eq, self.fs):
                 self.write_epoch = time.time()
@@ -594,7 +715,12 @@ class EqEditor:
             if m and abs(m - self.own_mtime) > 1e-6:
                 self.eq, self.own_mtime = E.load(), m
                 self.sel = None
+                self.loaded_slot = None              # not loaded from here: only an exact match is shown
                 self.note("eq.txt changed on disk - reloaded")
+            pm = self._presets_mtime()                             # presets edited elsewhere (another
+            if pm != self.presets_mtime:                           # instance, by hand): never load stale ones
+                self.presets, self.presets_mtime = E.load_presets(), pm
+                self.presets_ver += 1
 
     # ------------------------------------------------------------ drawing
     def status(self):
@@ -603,7 +729,10 @@ class EqEditor:
         if not self.installed:
             return "EQ engine not installed", RED
         if self.eq["bypass"]:
-            return "EQ BYPASS (B)", AMBER
+            if self.eq.get("match", False):          # opt-in only; normal bypass is pure
+                lvl = self.memo("loud", self.eq_key(), lambda: E.loudness_offset({**self.eq, "bypass": False}, self.fs))
+                return f"EQ BYPASS (B)  ·  level-matched {lvl:+.1f} dB" + (f"  ·  {pre}" if (pre := self.preset_label()) else ""), AMBER
+            return "EQ BYPASS (B)" + (f"  ·  {pre}" if (pre := self.preset_label()) else ""), AMBER
         pre = self.memo("pre", self.eq_key(), lambda: E.effective_preamp(self.eq, self.fs))
         live = ""
         if self.write_epoch:
@@ -613,7 +742,12 @@ class EqEditor:
             elif age > 1.5:
                 live = f"  · applies when {self.device_name()} plays"
         auto = "auto" if self.eq["auto"] else "manual"
-        return f"EQ  {E.describe(self.eq)}  ·  preamp {pre:+.1f} dB ({auto}){live}", AMBER
+        name = self.preset_label()
+        text = f"EQ  {name + '  ·  ' if name else ''}{E.describe(self.eq)}  ·  preamp {pre:+.1f} dB ({auto}){live}"
+        clip = self.clip_label()
+        if clip:                                     # first, so a narrow window still shows it
+            return f"{clip}  ·  {text.replace('EQ  ', '', 1)}", RED
+        return text, AMBER
 
     def _overlay(self, size, L, T, pw, ph, font):
         """EQ layer (right scale, 0 dB line, fill, curves, handles) on a transparent surface.

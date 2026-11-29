@@ -95,7 +95,17 @@ shows its shortcut.
   standard frequencies (bass-mid-treble, 2, 1, 2/3, 1/3 octave), drag up/down only. Switching layout fits
   the new bands to your current curve (within 0.25 dB at every band centre) - nothing you hear jumps.
 - **Presets**: 1 Flat, 2 HP 45 Hz, 3 Bass +, 4 Vocal, 5 Night; your own in `eq_presets.json`.
-- **Status line** shows the EQ, the preamp and `· live` once the engine has loaded the change.
+- **Status line** shows the preset in use (`preset 6 Contour …`, `(edited)` once you change it; found by
+  comparing the EQ with every slot, so it is right after a restart too), the EQ, the preamp and `· live`
+  once the engine has loaded the change. Menu > Load preset ticks the same preset.
+- **Minimise** sends the window to the system tray (no taskbar button): click the tray icon to bring it
+  back. Right-click it for your presets (the one in use is ticked), *Bypass EQ*, Show and Quit; its
+  tooltip shows the preset in use. Menu > Display > *Minimise to system tray* turns that off.
+- **Clip meter**: the engine counts samples that go over 0 dBFS after the EQ (and those already over in
+  the source). If any did in the last minute the status line turns red: `CLIPPING 840x in 1 min, peak
+  < 0.01 dB over` - lower the preamp by that much, or use auto preamp (A). Counting runs only while the
+  EQ is doing something; flat / bypass stay at zero cost.
+  While minimised nothing is analysed or drawn; the EQ keeps working.
 - Settings, window size / position, renderer and frame rate are remembered (`spectrum_state.json`).
 
 ## The EQ file
@@ -143,7 +153,11 @@ Lines the engine doesn't know (`autopreamp`, `layout`, `hpoff`, `lpoff`, comment
   and remembers that.
 - **Resilience**: the loopback capture reconnects by itself after an engine install or a Windows audio
   restart (PortAudio must be fully terminated to re-enumerate devices); at rest (silent, nothing changing)
-  no frames are drawn at all.
+  no frames are drawn at all, and none while minimised or on another virtual desktop.
+
+**Icon / shortcut**: `python tools\make_shortcut.py` writes `spectrum.ico` (same picture as the tray
+icon, `tools/make_icon.py`) and points the desktop shortcut *Spectrum* at it with the app's taskbar id
+(`AudioFilterEQ.Spectrum`), so the window gets its own taskbar button instead of grouping under Python.
 
 ## Building the engine
 
@@ -166,16 +180,19 @@ from the installed one).
 run_tests.cmd
 ```
 
-37 tests, ~30 s, **headless**: no window appears (SDL dummy driver; the GPU renderer draws into an
+51 tests, ~100 s, **headless**: no window appears (SDL dummy driver; the GPU renderer draws into an
 off-screen OpenGL buffer), the real EQ file and settings are never touched (temporary copies), the engine
 state is faked (no UAC, no audio restart). Screenshots go to `%TEMP%\afx_ui_shots`.
+The few real-window tests (minimise / restore, tray) park the window off-screen as a tool window (no
+taskbar button, not in Alt+Tab, tray icon added hidden) and check that it never takes the focus, so
+they can run while you use the PC.
 
 | File | What |
 |---|---|
 | `tests/test_eq_core.py` | EQ maths vs scipy, file round-trip, layout fitting accuracy, auto preamp |
 | `tests/test_apo_offline.py` | the DLL loaded in `apo/test_host.exe`: accuracy (0.000 dB vs scipy), bypass, CPU cost, click-free live changes, COM aggregation |
 | `tests/test_ui.py` | editing, reset/undo, presets, hand-edited file reload, locked without engine, engine button states, band picker, menus, 3 window sizes |
-| `tests/test_gpu.py` | GPU picture == CPU picture (pixel compare), switching, fallback on failure, real (hidden) OpenGL window resize / re-create |
+| `tests/test_gpu.py` | GPU picture == CPU picture (pixel compare), switching, fallback on failure, real (hidden) OpenGL window resize / re-create, real window minimise / restore via the tray icon or the taskbar (`tests/minimize_check.py`) |
 | `tests/test_phase1.py` | optimisations don't change results: band levels vs the original loop, ring buffer order, no needless uploads |
 
 Tools: `tests/perf.py` (CPU table per renderer × frame rate, real hidden window), `tests/profile_frame.py`
@@ -219,6 +236,7 @@ eq_core.py         EQ model, filter maths (same as the DLL), eq.txt format, layo
 eq_ui.py           EQ editing layer (curve, handles, buttons, engine install/uninstall)
 menu_ui.py         dropdown / context menus with submenus
 gpu_render.py      OpenGL renderer (moderngl)
+tray.py            system-tray icon (plain ctypes): minimise to tray, Show / Quit menu
 hp_player.py       stand-alone file player with a live high-pass filter
 apo/               the engine: C++ source, build, install / uninstall / trial scripts, offline test host
 tests/             pytest suite + perf / profiling tools

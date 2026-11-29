@@ -50,6 +50,40 @@ def test_ring_buffer_keeps_order():
     assert np.array_equal(buf[:, 0], stream[i - spectrum.FFT_N:i])
 
 
+def test_minimised_stops_analysis_and_drawing():
+    """While out of sight (minimised / other desktop) no FFT runs; after restore it renders again."""
+    import os
+    calls = {"n": 0}
+    real = spectrum.spectrum_db
+
+    def counting(*a, **k):
+        calls["n"] += 1
+        return real(*a, **k)
+    spectrum.spectrum_db = counting
+    t = {}
+
+    def minimise(c):
+        os.environ["AFX_FORCE_OUT_OF_SIGHT"] = "1"
+        t["n0"], t["t0"] = calls["n"], time.perf_counter()
+
+    def check_idle(c):
+        if time.perf_counter() - t["t0"] < 1.0:
+            raise NotYet("observe 1 s")
+        ran = calls["n"] - t["n0"]
+        os.environ.pop("AFX_FORCE_OUT_OF_SIGHT", None)
+        assert ran <= 1, f"{ran} analyses while minimised (expected none)"
+        t["n1"] = calls["n"]
+
+    def restored(c):
+        c.expect(calls["n"] - t["n1"] >= 5, "rendering again after restore")
+
+    try:
+        run_ui([minimise, check_idle, restored], fake_audio=True, timeout=4)
+    finally:
+        spectrum.spectrum_db = real
+        os.environ.pop("AFX_FORCE_OUT_OF_SIGHT", None)
+
+
 def test_gpu_ui_not_reuploaded_when_nothing_changes():
     """Frozen + no input: the big UI texture must not be re-uploaded every frame (it used to be 10x/s)."""
     t = {}

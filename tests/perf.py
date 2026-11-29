@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(renderer, fps, secs, mode_line=False, silent=False):
+def run(renderer, fps, secs, mode_line=False, silent=False, minimised=False):
     tmp = Path(tempfile.mkdtemp(prefix="afx_perf_"))
     state, out = tmp / "state.json", tmp / "perf.json"
     state.write_text(json.dumps({"renderer": renderer, "fps": fps, "help_seen": True, "size": [1407, 840],
@@ -25,6 +25,8 @@ def run(renderer, fps, secs, mode_line=False, silent=False):
     env.pop("SDL_VIDEODRIVER", None)
     if silent:
         env["AFX_SILENT"] = "1"
+    if minimised:
+        env["AFX_FORCE_OUT_OF_SIGHT"] = "1"
     subprocess.run([sys.executable, str(ROOT / "spectrum.py")], env=env, timeout=secs + 60,
                    capture_output=True, creationflags=0x08000000)
     return json.loads(out.read_text()) if out.exists() else None
@@ -43,3 +45,6 @@ if __name__ == "__main__":
         r = run(renderer, 30, secs + 4, silent=True)        # +4 s: bars fall, then the app goes to rest
         if r:
             print(f"{r['renderer']:<10}{'idle':>9}{r['fps_real']:>10.1f}{r['cpu_pct']:>15.1f}%{'no':>8}")
+        r = run(renderer, 30, secs, minimised=True)         # music may play: minimised must still rest
+        if r:
+            print(f"{r['renderer']:<10}{'minimised':>9}{r['fps_real']:>10.1f}{r['cpu_pct']:>15.1f}%{'-':>8}")

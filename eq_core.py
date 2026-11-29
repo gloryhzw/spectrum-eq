@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-CFG_PATH = Path(r"C:\ProgramData\AudioFilterEQ\eq.txt")
+CFG_PATH = Path(os.environ.get("AFX_CFG") or r"C:\ProgramData\AudioFilterEQ\eq.txt")   # AFX_CFG: real-window tests
 LOG_PATH = Path(r"C:\ProgramData\AudioFilterEQ\apo.log")
 DLL_PATH = Path(r"C:\Program Files\AudioFilterEQ\afx_apo.dll")
 PRESET_FILE = Path(__file__).resolve().parent / "eq_presets.json"
@@ -38,7 +38,8 @@ LAYOUT_ORDER = [0, 3, 5, 10, 15, 31]       # 0 = free
 
 def flat(layout=0):
     eq = {"hp": {"on": False, "f": 45.0, "slope": 24}, "lp": {"on": False, "f": 16000.0, "slope": 24},
-          "bands": [], "preamp": 0.0, "auto": True, "bypass": False, "layout": 0}
+          "bands": [], "preamp": 0.0, "auto": True, "bypass": False, "layout": 0,
+          "match": False}           # match (opt-in): bypass keeps the EQ's loudness; default = pure bypass
     return with_layout(eq, layout) if layout else eq
 
 
@@ -83,17 +84,37 @@ BUILTIN_PRESETS = {
 
 # ------------------------------------------------------------------ file format
 def to_text(eq, fs=48000):
+    """Level-matched bypass (bypass + match): the plug-in gets no filters, only a gain equal to the EQ's
+    loudness offset, so A/B compares tone at equal loudness. The filters stay in the file prefixed with
+    'x' (xhp, xpeak, ...): the plug-in ignores those names, the app restores them."""
+    matched = eq["bypass"] and eq.get("match", False)
     lines = ["# AudioFilter EQ - written by spectrum.py (hand edits are fine)"]
-    lines.append(f"bypass {1 if eq['bypass'] else 0}")
+    lines.append(f"bypass {1 if eq['bypass'] and not matched else 0}")
+    lines.append(f"matchlevel {1 if eq.get('match', False) else 0}")   # UI only
+    if matched:
+        lines.append("matchbypass 1")                                   # UI only: we are in (matched) bypass
+        lines.append(f"userpreamp {eq['preamp'] + 0.0:.2f}")            # UI only: the manual preamp, kept
     lines.append(f"autopreamp {1 if eq['auto'] else 0}")
     lines.append(f"layout {eq.get('layout', 0)}")              # UI only; the plug-in ignores it
-    lines.append(f"preamp {effective_preamp(eq, fs) + 0.0:.2f}")          # + 0.0 turns -0.0 into 0.0
+    pre = loudness_offset(eq, fs) if matched else effective_preamp(eq, fs)
+    lines.append(f"preamp {pre + 0.0:.2f}")                    # + 0.0 turns -0.0 into 0.0
+    x = "x" if matched else ""
     for k in ("hp", "lp"):
         p = eq[k]
-        lines.append(f"{k if p['on'] else k + 'off'} {p['f']:.1f} {p['slope']}")
+        lines.append(f"{x + k if p['on'] else k + 'off'} {p['f']:.1f} {p['slope']}")
     for b in eq["bands"]:
-        lines.append(f"{b['type']} {b['f']:.1f} {b['g']:.2f} {b['q']:.3f}")
+        lines.append(f"{x}{b['type']} {b['f']:.1f} {b['g']:.2f} {b['q']:.3f}")
     return "\n".join(lines) + "\n"
+
+
+_PINK = np.geomspace(40, 12000, 240)
+
+
+def loudness_offset(eq, fs=48000):
+    """Level change of the whole EQ (filters + preamp) for pink noise - equal energy per octave, a fair
+    stand-in for music. Used as the gain during level-matched bypass."""
+    db = response_db(eq, _PINK, fs)
+    return float(10 * np.log10(np.mean(10 ** (db / 10))))
 
 
 def parse(text):
@@ -106,13 +127,21 @@ def parse(text):
             t, v = ln[0].lower(), [float(x) for x in ln[1:]]
         except ValueError:
             continue
+        if t.startswith("x") and t[1:] in ("hp", "lp") + tuple(BAND_TYPES):
+            t = t[1:]                        # filter parked during a level-matched bypass
         if t == "bypass":
-            eq["bypass"] = v[0] != 0
+            eq["bypass"] = eq["bypass"] or v[0] != 0
+        elif t == "matchbypass":
+            eq["bypass"] = eq["bypass"] or v[0] != 0
+        elif t == "matchlevel":
+            eq["match"] = v[0] != 0
         elif t == "autopreamp":
             eq["auto"] = v[0] != 0
         elif t == "layout":
             eq["layout"] = int(v[0]) if int(v[0]) in LAYOUTS else 0
-        elif t == "preamp":
+        elif t == "preamp" and not any(l.split()[:2] == ["matchbypass", "1"] for l in text.splitlines()):
+            eq["preamp"] = v[0]              # (during a matched bypass the preamp line is the matching gain)
+        elif t == "userpreamp":
             eq["preamp"] = v[0]
         elif t in ("hp", "lp", "hpoff", "lpoff") and len(v) >= 2:
             k = t[:2]
@@ -207,6 +236,18 @@ def engine_state():
 
 def engine_installed():
     return engine_state()["installed"]
+
+
+def read_stats():
+    """The engine's clip meter (stats.txt next to eq.txt, written at a stream start and then at most once
+    a second when it changes): {'lock': unix ms of the stream start, 'oversout': samples over 0 dBFS after
+    the EQ, 'oversin': already over before it, 'peakout': highest level after the EQ in dBFS}, or None."""
+    try:
+        d = dict(ln.split(None, 1) for ln in CFG_PATH.with_name("stats.txt").read_text().splitlines() if ln.strip())
+        return {"lock": int(d["lock"]), "oversout": int(d["oversout"]), "oversin": int(d["oversin"]),
+                "peakout": float(d["peakout"])}
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def applied_since(t):

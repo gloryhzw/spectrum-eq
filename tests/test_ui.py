@@ -66,7 +66,9 @@ def test_bypass_reset_undo():
         return c.key(K.K_b)
 
     def reset(c):
-        c.expect("bypass 1" in c.cfg(), "bypass written")
+        txt = c.cfg()
+        c.expect("\nbypass 1\n" in txt, "pure bypass written")
+        assert "matchbypass" not in txt, "B must be a pure bypass by default"
         return c.key(K.K_b) + c.key(K.K_0)
 
     def undo_by_button(c):
@@ -109,6 +111,134 @@ def test_presets_save_and_load():
         c.expect(c.ed.eq["bands"] and c.ed.eq["bands"][0]["f"] == 2000.0, "preset 7 restored")
 
     run_ui([save7, load3, load7, check], eq_text="peak 2000 -3 2\n")
+
+
+def test_status_shows_the_preset_in_use():
+    def load3(c):
+        return c.key(K.K_3)
+
+    def shown(c):
+        c.expect("preset 3 Bass +" in c.ed.status()[0], "loaded preset in the status line")
+        items = {i.get("label"): i for i in c.ed.menu_items(True, lambda: None) if i.get("label")}
+        ticks = [i["label"] for i in items["Load preset"]["sub"]() if i.get("checked")]
+        assert ticks == ["3  Bass +"], ticks
+        return c.key(K.K_b)
+
+    def bypassed(c):
+        c.expect(c.ed.status()[0].startswith("EQ BYPASS") and "preset 3 Bass +" in c.ed.status()[0], "kept in bypass")
+        return c.key(K.K_b)
+
+    def restart_matches(c):
+        import eq_core
+        import eq_ui
+        c.expect("lowshelf" in eq_core.CFG_PATH.read_text() and not c.ed.dirty, "preset written to eq.txt")
+        ed = c.ed
+        try:
+            fresh = eq_ui.EqEditor(ed.fs, 1.0)               # a new start: knows only the file
+        finally:
+            c.ed = ed                                        # (the harness hooks every new editor)
+        assert fresh.preset_label() == "preset 3 Bass +", fresh.preset_label()
+
+    def edit(c):
+        c.ed.eq["bands"][0]["g"] += 1.0
+        c.ed.changed()
+
+    def edited(c):
+        c.expect("preset 3 Bass + (edited)" in c.ed.status()[0], "edited after a change")
+        return c.key(K.K_0)
+
+    def flat(c):
+        c.expect("preset 1 Flat" in c.ed.status()[0], "reset = the Flat preset")
+
+    run_ui([load3, shown, bypassed, restart_matches, edit, edited, flat], eq_text="peak 2000 -3 2\n")
+
+
+def test_clip_meter_in_status():
+    """The engine's stats.txt (fake here): clipping in the last minute turns the status line red."""
+    import time as _t
+
+    def stats(c, overs, src=0, peak=1.7, lock=None):
+        import eq_core
+        lock = lock or c.lock
+        eq_core.CFG_PATH.with_name("stats.txt").write_text(
+            f"lock {lock}\noversout {overs}\noversin {src}\npeakout {peak}\nrate 48000\nchannels 2\n")
+
+    def new_stream(c):
+        c.lock = int(_t.time() * 1000)
+        stats(c, 0, peak=-3.0)
+
+    def quiet(c):
+        c.expect(c.ed.clip["lock"] == c.lock, "stats read")
+        assert "CLIPPING" not in c.ed.status()[0] and c.ed.status()[1] != eq_ui_red(), c.ed.status()
+        stats(c, 480)
+
+    def clipping(c):
+        c.expect("CLIPPING 480x in 1 min, peak 1.7 dB over" in c.ed.status()[0], "clipping shown")
+        assert c.ed.status()[1] == eq_ui_red()
+        stats(c, 0, lock=c.lock + 5000, peak=-2.0)         # next stream: its own count, from 0
+
+    def next_stream(c):
+        c.expect("CLIPPING" not in c.ed.status()[0], "a new stream starts from 0")
+        stats(c, 900, src=900, lock=c.lock + 5000)
+
+    def source(c):
+        c.expect("(source already over)" in c.ed.status()[0], "overs that were already in the source")
+
+    run_ui([new_stream, quiet, clipping, next_stream, source], eq_text="peak 2000 6 1\n", timeout=4)
+
+
+def test_tray_menu_items_load_presets_and_bypass():
+    def items(c):
+        it = c.ed.tray_items()
+        labels = [i.get("label") for i in it]
+        assert "1  Flat" in labels and "Bypass EQ" in labels, labels
+        next(i for i in it if i.get("label") == "3  Bass +")["action"]()          # as the tray would run it
+
+    def bass(c):
+        c.expect("preset 3 Bass +" in c.ed.status()[0], "preset 3 loaded from the tray")
+        it = c.ed.tray_items()
+        assert [i["label"] for i in it if i.get("checked")] == ["3  Bass +"]
+        assert "preset 3 Bass +" in c.ed.tray_tip()
+        next(i for i in it if i.get("label") == "Bypass EQ")["action"]()
+
+    def bypassed(c):
+        c.expect(c.ed.eq["bypass"] and "EQ BYPASS" in c.ed.tray_tip(), "bypass from the tray")
+        assert next(i for i in c.ed.tray_items() if i.get("label") == "Bypass EQ")["checked"]
+
+    run_ui([items, bass, bypassed], eq_text="peak 2000 -3 2\n")
+
+
+def test_tray_menu_without_engine():
+    def check(c):
+        it = c.ed.tray_items()
+        assert len(it) == 1 and not it[0]["enabled"], it
+        assert "not installed" in c.ed.tray_tip()
+
+    run_ui([check], engine={"installed": False, "endpoints": [], "outdated": False})
+
+
+def eq_ui_red():
+    import eq_ui
+    return eq_ui.RED
+
+
+def test_presets_edited_on_disk_are_reloaded():
+    """Presets changed outside the app (by hand / another instance): loading one must use the new version."""
+    def edit_presets(c):
+        import json
+        import eq_core
+        eq = eq_core.parse("peak 650 0 3\n")
+        eq_core.PRESET_FILE.write_text(json.dumps({"8": {"name": "Mine", "eq": eq}}), encoding="utf-8")
+
+    def reloaded(c):
+        c.expect("8" in c.ed.presets and c.ed.presets["8"]["name"] == "Mine", "presets re-read from disk")
+        return c.key(K.K_8)
+
+    def loaded_new(c):
+        c.expect(c.ed.eq["bands"] and c.ed.eq["bands"][0]["g"] == 0.0, "the new preset 8 was loaded")
+        c.expect("preset 8 Mine" in c.ed.status()[0], "and shown")
+
+    run_ui([edit_presets, reloaded, loaded_new], eq_text="peak 2000 -3 2\n")
 
 
 def test_hand_edited_file_is_reloaded():
@@ -261,6 +391,33 @@ def test_main_menu():
 
     run_ui([open_btn, bands_sub, pick5, right_click, fps_sub, pick15, f10_enter_is_safe, down_enter, presets,
             load_sub, load3, line, line_click, outside, check], state={"mode_line": False})
+
+
+# ------------------------------------------------------------------ live spectrum on / off
+def test_live_spectrum_off_closes_capture_and_keeps_eq():
+    import gc
+    import spectrum
+
+    def caps():
+        return [o for o in gc.get_objects() if isinstance(o, (spectrum.Capture, spectrum.NoCapture))]
+
+    def off(c):
+        return c.key(K.K_s)
+
+    def check_off(c):
+        c.expect(c.state().get("spectrum_on") is False, "off saved")
+        live = [o for o in caps() if isinstance(o, spectrum.NoCapture)]
+        assert live, "capture replaced by NoCapture (stream closed)"
+        return c.key(K.K_b)                                  # EQ still works while off
+
+    def eq_works(c):
+        c.expect(c.ed.eq["bypass"], "bypass works with the spectrum off")
+        return c.key(K.K_b) + c.key(K.K_s)
+
+    def back_on(c):
+        c.expect(c.state().get("spectrum_on") is True, "on saved")
+
+    run_ui([off, check_off, eq_works, back_on], eq_text="peak 1000 3 1\n")
 
 
 # ------------------------------------------------------------------ layout / robustness

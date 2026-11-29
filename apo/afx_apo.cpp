@@ -32,6 +32,8 @@ static HMODULE g_module;
 static volatile LONG g_objects, g_locks;
 static WCHAR g_cfgPath[MAX_PATH] = L"C:\\ProgramData\\AudioFilterEQ\\eq.txt";
 static WCHAR g_logPath[MAX_PATH] = L"C:\\ProgramData\\AudioFilterEQ\\apo.log";
+// Clip statistics for spectrum.py (samples over 0 dBFS after the EQ), next to the config file.
+static WCHAR g_statsPath[MAX_PATH] = L"C:\\ProgramData\\AudioFilterEQ\\stats.txt";
 
 enum { MAXST = 64, MAXCH = 8 };
 
@@ -171,6 +173,41 @@ static Chain *buildChain(const char *text, double fs, int *bypassOut) {
     return c;
 }
 
+// Read the config file into a fresh chain if it changed since (*lastWrite, *lastSize), which are then
+// updated. Returns the chain, or NULL: *status 0 = unchanged, -1 = file missing, -2 = can't read / no memory.
+// Not real-time: called by LockForProcess (so the first buffer is already filtered) and the watcher thread.
+static Chain *readConfig(double fs, FILETIME *lastWrite, DWORD *lastSize, int *bypass, int *status) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(g_cfgPath, GetFileExInfoStandard, &fa)) { *status = -1; return NULL; }
+    if (CompareFileTime(&fa.ftLastWriteTime, lastWrite) == 0 && fa.nFileSizeLow == *lastSize) { *status = 0; return NULL; }
+    char text[16384];                            // on the stack: several engine instances may read at once
+    HANDLE h = CreateFileW(g_cfgPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) { *status = -2; return NULL; }   // being replaced, try again later
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, text, sizeof text - 1, &got, NULL);
+    CloseHandle(h);
+    if (!ok) { *status = -2; return NULL; }
+    text[got] = 0;
+    Chain *c = buildChain(text, fs, bypass);
+    if (!c) { *status = -2; return NULL; }
+    *lastWrite = fa.ftLastWriteTime; *lastSize = fa.nFileSizeLow;
+    *status = 1;
+    return c;
+}
+
+// Samples beyond full scale (|x| > 1) in a buffer, and the largest |x|. One read-only pass.
+static inline UINT32 countOvers(const float *buf, UINT32 n, float *maxAbs) {
+    UINT32 overs = 0; float mx = *maxAbs;
+    for (UINT32 i = 0; i < n; i++) {
+        float a = fabsf(buf[i]);
+        overs += a > 1.0f;
+        mx = a > mx ? a : mx;
+    }
+    *maxAbs = mx;
+    return overs;
+}
+
 static inline void runChain(Chain *c, float *buf, UINT32 frames, int nch) {
     int ch = nch < MAXCH ? nch : MAXCH;
     for (int k = 0; k < c->n; k++) {
@@ -212,6 +249,12 @@ class AfxApo : public IAudioProcessingObject,
 
     HANDLE m_thread = NULL, m_stop = NULL;
     DWORD m_tid = 0;
+    FILETIME m_cfgTime = {0, 0};         // version of the config in use (the watcher starts from it)
+    // clip meter: written by the audio thread only, read by the watcher (aligned 64/32-bit = atomic)
+    volatile LONG64 m_oversOut = 0, m_oversIn = 0;
+    volatile float m_peakOut = 0;        // largest |sample| after the EQ since lock
+    LONG64 m_lockMs = 0;                 // unix ms of the lock: a new stream = counters start again
+    DWORD m_cfgSize = 0xFFFFFFFF;
 
     // COM aggregation: the audio engine creates every APO inside its own outer object.
     // m_inner is the non-delegating IUnknown (owns our lifetime); the IUnknown methods of all the
@@ -347,6 +390,16 @@ public:
         m_tmp = (float *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)m_maxFrames * m_nch * sizeof(float) + 64);
         if (!m_tmp) return E_OUTOFMEMORY;
         LOG_INFO("lock: %.0f Hz, %d ch, max %u frames", m_fs, m_nch, m_maxFrames);
+        // Load the EQ before the first buffer: every stream start (play after pause) locks again, and
+        // waiting for the watcher let ~50 ms through unfiltered, then switched the EQ in - a glitch.
+        m_cfgTime.dwLowDateTime = m_cfgTime.dwHighDateTime = 0; m_cfgSize = 0xFFFFFFFF;
+        m_oversOut = m_oversIn = 0; m_peakOut = 0;
+        FILETIME now; GetSystemTimeAsFileTime(&now);
+        m_lockMs = (LONG64)((((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime) / 10000 - 11644473600000ULL);
+        int bypass = 0, status = 0;
+        m_active = readConfig(m_fs, &m_cfgTime, &m_cfgSize, &bypass, &status);
+        if (m_active) LOG_INFO("config loaded: %d biquads, gain %.2f dB%s (at lock)", m_active->n, 20 * log10(m_active->gain), bypass ? ", BYPASS" : "");
+        else LOG_INFO("no config at lock (%s) - the watcher keeps trying", status == -1 ? "file missing" : "unreadable");
         m_locked = true;
         startWatcher();
         return S_OK;
@@ -392,6 +445,11 @@ public:
 
         Chain *next = NULL;
         if (m_retired == NULL) next = (Chain *)InterlockedExchangePointer((PVOID volatile *)&m_pending, NULL);
+        // clip meter, only while the EQ does something (flat / bypass stays at zero cost)
+        Chain *will = next ? next : m_active;
+        bool meter = will && (will->n || will->gain != 1.0) && ip->u32BufferFlags != BUFFER_SILENT;
+        float peakIn = 0;
+        if (meter) m_oversIn += countOvers(dst, frames * m_nch, &peakIn);
         if (next) {
             Chain *old = m_active;
             if (old) {
@@ -411,13 +469,27 @@ public:
                 m_active = next;
                 InterlockedExchangePointer((PVOID volatile *)&m_retired, old);
             } else {
+                // first chain while playing (no config at lock): fade in from the dry signal, no step
+                SIZE_T bytes = (SIZE_T)frames * m_nch * sizeof(float);
+                CopyMemory(m_tmp, dst, bytes);
+                runChain(next, m_tmp, frames, m_nch);
+                float inv = frames > 1 ? 1.0f / (frames - 1) : 1.0f;
+                for (UINT32 i = 0; i < frames; i++) {
+                    float t = i * inv;
+                    float *a = dst + (SIZE_T)i * m_nch, *b = m_tmp + (SIZE_T)i * m_nch;
+                    for (int j = 0; j < m_nch; j++) a[j] += (b[j] - a[j]) * t;
+                }
                 m_active = next;
-                runChain(m_active, dst, frames, m_nch);
             }
         } else if (m_active) {
             runChain(m_active, dst, frames, m_nch);
         }
         _mm_setcsr(csr);
+        if (meter) {
+            float peak = m_peakOut;
+            m_oversOut += countOvers(dst, frames * m_nch, &peak);
+            m_peakOut = peak;
+        }
         if (m_active && (m_active->n || m_active->gain != 1.0)) op->u32BufferFlags = BUFFER_VALID;
     }
 
@@ -446,37 +518,46 @@ private:
         if (m_stop) { CloseHandle(m_stop); m_stop = NULL; }
     }
 
+    void writeStats(LONG64 overOut, LONG64 overIn) {
+        WCHAR tmp[MAX_PATH + 8];
+        lstrcpynW(tmp, g_statsPath, MAX_PATH); lstrcatW(tmp, L".tmp");
+        HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return;
+        float pk = m_peakOut;
+        char buf[256];
+        int n = _snprintf(buf, sizeof buf, "lock %lld\noversout %lld\noversin %lld\npeakout %.2f\nrate %.0f\nchannels %d\n",
+                          m_lockMs, overOut, overIn, pk > 0 ? 20 * log10(pk) : -200.0, m_fs, m_nch);
+        DWORD w; WriteFile(h, buf, n, &w, NULL);
+        CloseHandle(h);
+        MoveFileExW(tmp, g_statsPath, MOVEFILE_REPLACE_EXISTING);   // readers never see half a file
+    }
+
     static DWORD WINAPI watcherMain(LPVOID arg) {
         AfxApo *self = (AfxApo *)arg;
-        FILETIME lastWrite = {0, 0};
-        DWORD lastSize = 0xFFFFFFFF;
+        FILETIME lastWrite = self->m_cfgTime;    // what LockForProcess already loaded
+        DWORD lastSize = self->m_cfgSize;
         bool missingLogged = false;
+        LONG64 statsOut = -1, statsIn = -1;
+        DWORD statsTick = 0;
         while (WaitForSingleObject(self->m_stop, 50) == WAIT_TIMEOUT) {
             Chain *r = (Chain *)InterlockedExchangePointer((PVOID volatile *)&self->m_retired, NULL);
             if (r) HeapFree(GetProcessHeap(), 0, r);
 
-            WIN32_FILE_ATTRIBUTE_DATA fa;
-            if (!GetFileAttributesExW(g_cfgPath, GetFileExInfoStandard, &fa)) {
+            // clip stats: at the start of a stream, then at most once a second and only when they change
+            LONG64 o = self->m_oversOut, i = self->m_oversIn;
+            if ((o != statsOut || i != statsIn) && (statsOut < 0 || GetTickCount() - statsTick >= 1000)) {
+                self->writeStats(o, i);
+                statsOut = o; statsIn = i; statsTick = GetTickCount();
+            }
+
+            int bypass = 0, status = 0;
+            Chain *c = readConfig(self->m_fs, &lastWrite, &lastSize, &bypass, &status);
+            if (status == -1) {
                 if (!missingLogged) { LOG_INFO("config not found (bypass)"); missingLogged = true; }
                 continue;
             }
             missingLogged = false;
-            if (CompareFileTime(&fa.ftLastWriteTime, &lastWrite) == 0 && fa.nFileSizeLow == lastSize) continue;
-
-            char text[16384];
-            HANDLE h = CreateFileW(g_cfgPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   NULL, OPEN_EXISTING, 0, NULL);
-            if (h == INVALID_HANDLE_VALUE) continue;   // being replaced, try next tick
-            DWORD got = 0;
-            BOOL ok = ReadFile(h, text, sizeof text - 1, &got, NULL);
-            CloseHandle(h);
-            if (!ok) continue;
-            text[got] = 0;
-            lastWrite = fa.ftLastWriteTime; lastSize = fa.nFileSizeLow;
-
-            int bypass = 0;
-            Chain *c = buildChain(text, self->m_fs, &bypass);
-            if (!c) continue;
+            if (!c) continue;                          // unchanged, or try again next tick
             Chain *prev = (Chain *)InterlockedExchangePointer((PVOID volatile *)&self->m_pending, c);
             if (prev) HeapFree(GetProcessHeap(), 0, prev);   // never picked up, superseded
             LOG_INFO("config loaded: %d biquads, gain %.2f dB%s", c->n, 20 * log10(c->gain), bypass ? ", BYPASS" : "");
@@ -533,7 +614,12 @@ __declspec(dllexport) HRESULT __stdcall DllCanUnloadNow() {
 }
 // Test hook: point the DLL at another config / log file (used only by the offline test host).
 __declspec(dllexport) void __stdcall AfxSetPaths(const WCHAR *cfg, const WCHAR *log) {
-    if (cfg) lstrcpynW(g_cfgPath, cfg, MAX_PATH);
+    if (cfg) {
+        lstrcpynW(g_cfgPath, cfg, MAX_PATH);
+        lstrcpynW(g_statsPath, cfg, MAX_PATH);                     // stats.txt in the config's folder
+        WCHAR *slash = wcsrchr(g_statsPath, L'\\');
+        if (slash && (slash - g_statsPath) + 10 < MAX_PATH) lstrcpyW(slash + 1, L"stats.txt");
+    }
     if (log) lstrcpynW(g_logPath, log, MAX_PATH);
 }
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {

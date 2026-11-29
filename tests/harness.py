@@ -155,9 +155,16 @@ def run_ui(steps, eq_text="preamp 0\n", engine=None, state=None, timeout=3.0, fa
     t_step = [None]
     real_get = saved["get"]
 
+    t_start = time.perf_counter()
+
     def get():
         evs = real_get()
-        if err[0] or c.ed is None or c.ed.geom is None or c.ed.menu is None:
+        if err[0]:
+            return evs
+        if c.ed is None or c.ed.geom is None or c.ed.menu is None:
+            if time.perf_counter() - t_start > 30:       # never hang the suite: no drawn editor to drive
+                err[0] = AssertionError("no drawn EQ editor after 30 s (did a step create another EqEditor?)")
+                return evs + [pygame.event.Event(pygame.QUIT)]
             return evs
         if not queue:
             return evs + [pygame.event.Event(pygame.QUIT)]

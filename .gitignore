@@ -23,3 +23,6 @@ music/
 *.flac
 *.wav
 *.mp3
+
+# local backups
+*.bak*

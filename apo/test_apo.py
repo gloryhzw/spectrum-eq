@@ -73,7 +73,24 @@ out, _ = host("sweep", "50", "1000")
 print("\nbypass:", out.replace("\n", "  "))
 open(CFG, "w").write("hp 45 24\npeak 100 6 1\nlowshelf 60 6 0.7\nhighshelf 9000 4 0.7\npreamp -6\n")
 out, err = host("bench"); print(out.strip())
+open(CFG, "w").write("preamp -6\n")          # stream start: EQ in effect from the first buffer (no raw audio)
+out, _ = host("start")
+print(out.strip())
+gains = [float(t) for ln in out.strip().split("\n") for t in ln.split() if t.lstrip("-").replace(".", "").isdigit()
+         and "." in t]
+start_ok = len(gains) == 9 and all(abs(v + 6.0) < 0.01 for v in gains)
+print("stream start:", "OK - filtered from the first sample" if start_ok else "FAIL - unfiltered audio at stream start")
+open(CFG, "w").write("preamp 6\n")           # clip meter: a 0.75 sine pushed to +3.5 dBFS
+host("clip")
+st = dict(ln.split() for ln in open(os.path.join(tmp, "stats.txt")).read().split("\n") if ln.strip())
+x = (0.75 * np.sin(2 * np.pi * 1000 / FS * np.arange(100 * 480))).astype(np.float32)
+y = x * np.float32(10 ** (6 / 20))
+want = 2 * int(np.sum(np.abs(y) > 1))                    # both channels
+clip_ok = (int(st["oversout"]) == want and int(st["oversin"]) == 0
+           and abs(float(st["peakout"]) - 20 * np.log10(np.abs(y).max())) < 0.05)
+print(f"clip meter: {st}  expected oversout {want} -> {'OK' if clip_ok else 'FAIL'}")
 out, err = host("switch"); print(out.strip())
 print(err.strip())
 print("\nlog:\n" + open(LOG).read()[-600:])
-print("PASS" if worst_all < 0.1 else "FAIL", f"(worst {worst_all:.3f} dB)")
+print("PASS" if worst_all < 0.1 and start_ok and clip_ok else "FAIL",
+      f"(worst {worst_all:.3f} dB, stream start {'ok' if start_ok else 'BAD'}, clip meter {'ok' if clip_ok else 'BAD'})")

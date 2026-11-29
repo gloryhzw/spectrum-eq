@@ -161,6 +161,38 @@ int main(int argc, char **argv) {
         }
         printf("60 s of stereo audio processed in %.2f ms -> %.4f %% of one core, %.2f us per 10 ms buffer\n",
                busy * 1000, busy / 60 * 100, busy / blocks * 1e6);
+    } else if (!strcmp(mode, "start")) {
+        // A stream starting (play after pause = unlock + lock): the very first buffers after each lock,
+        // with no settle time, must already have the EQ. Prints the gain of buffers 1, 2 and 20.
+        for (int cycle = 0; cycle < 3; cycle++) {
+            if (cycle) {
+                cfg->UnlockForProcess();
+                hr = cfg->LockForProcess(1, &pin, 1, &pout);
+                if (FAILED(hr)) { printf("relock %08lx\n", hr); return 1; }
+            }
+            double ph = 0, dph = 2 * M_PI * 1000 / FS, g[20];
+            for (int b = 0; b < 20; b++) {
+                double in2 = 0, out2 = 0;
+                for (int i = 0; i < N; i++) {
+                    float v = (float)(0.5 * sin(ph)); ph += dph;
+                    buf[i * 2] = buf[i * 2 + 1] = v; in2 += (double)v * v;
+                }
+                process();
+                for (int i = 0; i < N; i++) out2 += (double)buf[i * 2] * buf[i * 2];
+                g[b] = 10 * log10(out2 / in2);
+            }
+            printf("start %d: buffer1 %.3f dB  buffer2 %.3f dB  buffer20 %.3f dB\n", cycle + 1, g[0], g[1], g[19]);
+        }
+    } else if (!strcmp(mode, "clip")) {
+        // 1 s of a 0.75 sine at 1 kHz in real time (so the watcher writes stats.txt), then 1.2 s quiet
+        double ph = 0, dph = 2 * M_PI * 1000 / FS;
+        for (int b = 0; b < 100; b++) {
+            for (int i = 0; i < N; i++) { float v = (float)(0.75 * sin(ph)); ph += dph; buf[i * 2] = buf[i * 2 + 1] = v; }
+            process();
+            Sleep(10);
+        }
+        Sleep(1200);
+        printf("clip run done\n");
     } else if (!strcmp(mode, "switch")) {
         const char *A = "preamp 0\n", *B = "preamp -6\nhp 200 48\npeak 100 6 1\n";
         writeFile(argv[2], A); settle();

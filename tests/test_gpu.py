@@ -91,6 +91,27 @@ def test_real_gl_window_resize_and_recreate():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_offscreen_saved_position_is_rejected():
+    import spectrum
+    assert not spectrum.pos_on_screen([-32000, -32000]), "Windows' minimised position must be rejected"
+    assert not spectrum.pos_on_screen(None)
+    assert spectrum.pos_on_screen([100, 100]), "a point on the primary monitor is fine"
+
+
+@pytest.mark.parametrize("renderer,mode", [("gpu", "tray"), ("cpu", "tray"), ("gpu", "taskbar")])
+def test_real_window_minimise_restore(renderer, mode):
+    """Real window (parked off-screen), minimised 7 s, restored from the tray icon (hidden in tests)
+    or, with the tray setting off, like a taskbar click."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    env = {k: v for k, v in os.environ.items() if k != "SDL_VIDEODRIVER"}
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name("minimize_check.py")), renderer, mode],
+                       capture_output=True, text=True, timeout=120, creationflags=0x08000000, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 @needs_gl
 def test_gpu_failure_falls_back_to_cpu():
     import gpu_render

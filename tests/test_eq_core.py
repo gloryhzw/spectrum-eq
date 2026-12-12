@@ -118,3 +118,101 @@ def test_plugin_ignores_ui_only_lines():
     t = E.to_text(E.flat())
     for line in ("layout 0", "autopreamp 1", "hpoff 45.0 24", "lpoff 16000.0 24"):
         assert line in t
+
+
+def test_rename_preset_keeps_eq_and_default_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(E, "PRESET_FILE", tmp_path / "presets.json")
+    eq = E.parse("peak 174 -10 5.21\n")
+    E.save_preset(2, eq)
+    pr = E.rename_preset(2, "  Room   房間 ")
+    assert pr["2"]["name"] == "Room 房間" and pr["2"]["eq"] == eq
+    assert E.load_presets()["2"]["name"] == "Room 房間"                 # on disk (UTF-8)
+    assert E.save_preset(2, eq)["2"]["name"] == "Room 房間"             # replacing keeps the user's name
+    assert E.rename_preset(2, "")["2"]["name"] == "Preset 2"            # empty = default
+    assert E.rename_preset(3, "My bass")["3"]["name"] == "My bass"      # a built-in can be renamed ...
+    assert E.rename_preset(3, "")["3"]["name"] == E.BUILTIN_PRESETS["3"]["name"]   # ... and back
+    assert "3" not in __import__("json").loads((tmp_path / "presets.json").read_text(encoding="utf-8"))
+    assert len(E.rename_preset(2, "x" * 99)["2"]["name"]) == E.PRESET_NAME_MAX
+    try:
+        E.rename_preset(9, "nope")
+        assert False, "empty slot"
+    except KeyError:
+        pass
+
+
+def test_per_speaker_bands():
+    eq = E.flat()
+    eq["bands"] = [E._band("peak", 174, -10, 5.21), E._band("peak", 62, -6, 9.8, "L"), E._band("peak", 100, 6, 1, "R")]
+    assert E.is_split(eq) and E.curve_channels(eq) == ["L", "R"]
+    assert not E.is_split(E.BUILTIN_PRESETS["3"]["eq"]) and "ch" not in E._band("peak", 1, 1, 1)
+    text = E.to_text(eq)
+    assert "peak 62.0 -6.00 9.800 L\n" in text and "peak 100.0 6.00 1.000 R\n" in text and "peak 174.0 -10.00 5.210\n" in text
+    back = E.parse(text)
+    assert [b.get("ch") for b in back["bands"]] == [None, "L", "R"]
+    assert E.parse("peak 62 -6 9.8 l\n")["bands"][0]["ch"] == "L"          # hand-written, lower case
+    l, r = (E.response_db(eq, [62.0, 100.0], FS, with_preamp=False, ch=c) for c in "LR")
+    assert l[0] < -5.9 and l[1] < 0    # L: no R boost
+    assert r[1] > 5 and r[0] > -1                                                          # R: no L cut
+    assert -6.1 < E.effective_preamp(eq) < -4.5          # the R boost sets the shared preamp
+    assert "L/R split (1 L only, 1 R only)" in E.describe(eq)
+    import pytest
+    with pytest.raises(ValueError):
+        E.with_layout(eq, 10)
+
+
+def test_split_edge_cases():
+    import pytest
+    eq = E.parse("hp 45 24 L\npeak 62 -6 9.8 L\npeak 62 -3 9.8 R\n")
+    assert eq["hp"]["on"] and eq["hp"]["f"] == 45, "a tag on hp is ignored (the engine applies it to both)"
+    with pytest.raises(ValueError):
+        E.response_db(eq, [62.0], FS)                  # never silently sum both speakers' bands
+    assert abs(E.response_db(eq, [62.0], FS, which=0)[0] + 6) < 0.05   # one band's own curve still works
+    assert abs(E.response_db(E.flat(), [62.0], FS)[0]) < 1e-6               # single-curve EQs: unchanged API
+
+
+def test_fir_room_correction(tmp_path):
+    """'fir L|R <path>' lines: kept through parse / to_text (also parked as xfir in a matched bypass), the
+    curve includes the filter's magnitude per speaker, {fs} picks the file for the rate."""
+    from scipy.io import wavfile
+    h = signal.firwin(255, 1000, fs=FS) * 0.5                     # -6 dB in the pass band
+    wavfile.write(str(tmp_path / "rc_L_48000.wav"), FS, h.astype(np.float32))
+    wavfile.write(str(tmp_path / "rc_R_48000.wav"), FS, (h * 0.25).astype(np.float32))
+    path = str(tmp_path / "rc_{ch}_{fs}.wav")
+    eq = {**E.flat(), "fir": {c: path.replace("{ch}", c) for c in E.CHANNELS}}
+    text = E.to_text(eq)
+    assert f"fir L {eq['fir']['L']}" in text and E.parse(text) == eq
+    assert E.is_split(eq) and E.curve_channels(eq) == ["L", "R"]
+    assert abs(E.response_db(eq, [100], FS, ch="L")[0] + 6.02) < 0.1
+    assert abs(E.response_db(eq, [100], FS, ch="R")[0] + 18.06) < 0.1
+    assert E.response_db(eq, [100], FS, which=0, ch="L").size == 1          # band-only curves ignore the FIR
+    matched = E.to_text({**eq, "bypass": True, "match": True})
+    assert "xfir L" in matched and E.parse(matched)["fir"] == eq["fir"]
+    gone = {**E.flat(), "fir": {"L": str(tmp_path / "missing_{fs}.wav")}}
+    assert abs(E.response_db(gone, [100], FS, ch="L")[0]) < 1e-6               # missing file: no effect, like the engine
+    # status line: kind + delay (block 256 + main peak, as the engine's GetLatency); firwin(255) peaks at 127
+    ms, timing = E.fir_delay_ms(eq)
+    assert timing and abs(ms - (256 + 127) / FS * 1000) < 1e-6
+    assert "FIR room + bass timing (L+R) · +8 ms delay" in E.describe(eq)
+    d0 = np.zeros(64, np.float32); d0[0] = 1
+    wavfile.write(str(tmp_path / "mp_48000.wav"), FS, d0)
+    mp = {**E.flat(), "fir": {"L": str(tmp_path / "mp_{fs}.wav")}}
+    assert E.fir_delay_ms(mp) == (256 / FS * 1000, False) and "FIR room correction (L) · +5 ms delay" in E.describe(mp)
+    assert E.fir_delay_ms({**eq, "bypass": True}) == (0.0, False)
+    assert "file missing" in E.describe(gone)
+
+
+def test_dll_version(tmp_path):
+    """Engine / foobar component versions are read from the 'MARKER=x.y;' string inside the DLL file."""
+    new = tmp_path / "new.dll"
+    new.write_bytes(b"MZ\x00junk DLL loaded into %s (AFX_VERSION=1.5;) more\x00")
+    old = tmp_path / "old.dll"
+    old.write_bytes(b"MZ\x00no marker here\x00")
+    foo = tmp_path / "foo.dll"
+    foo.write_bytes(b"MZ FOO_SEQ_VERSION=1.1; engine AFX_VERSION=1.5;\x00")
+    assert E.dll_version(new)[0] == "1.5" and E.dll_version(new)[1] > 0
+    assert E.dll_version(old)[0] == ""                                  # built before versions were embedded
+    assert E.dll_version(tmp_path / "missing.dll") == (None, None)
+    assert E.dll_version(foo, b"FOO_SEQ_VERSION")[0] == "1.1" and E.dll_version(foo)[0] == "1.5"
+    log = tmp_path / "foobar.log"                                        # the component's log: latest session wins
+    log.write_text("x foo_spectrum_eq FOO_SEQ_VERSION=1.0; loaded\ny\nz foo_spectrum_eq FOO_SEQ_VERSION=1.1; loaded\n")
+    assert E.dll_version(log, b"FOO_SEQ_VERSION")[0] == "1.1"

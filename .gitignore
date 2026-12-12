@@ -26,3 +26,16 @@ music/
 
 # local backups
 *.bak*
+
+# machine-specific install records
+apo/state.json.gone_*
+
+# intermediate build output
+apo/obj/
+foobar/obj/
+foobar/*.dll
+foobar/*.lib
+foobar/*.exp
+# foobar2000 SDK: download it yourself (see foobar/README.md)
+foobar/sdk_dl/
+*.7z

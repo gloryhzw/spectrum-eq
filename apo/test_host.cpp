@@ -1,7 +1,7 @@
 // Offline test host: loads afx_apo.dll in-process (no Windows audio involved), drives it the way
 // audiodg does (format negotiation, LockForProcess, APOProcess every 10 ms) and measures it.
 //
-//   test_host <dll> <cfg> <log> sweep f1 f2 ...   -> "f gain_dB" per line (stereo, 48 kHz)
+//   test_host <dll> <cfg> <log> sweep f1 f2 ...   -> "f gainL_dB gainR_dB" per line (stereo, 48 kHz)
 //   test_host <dll> <cfg> <log> bench             -> CPU cost per second of audio
 //   test_host <dll> <cfg> <log> switch            -> rewrites the config while playing, reports glitches
 #include "apo_defs.h"
@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
         settle();
         for (int a = 5; a < argc; a++) {
             double f = atof(argv[a]), ph = 0, dph = 2 * M_PI * f / FS;
-            double sumIn = 0, sumOut = 0;
+            double sumIn = 0, sumOut = 0, sumOutR = 0;
             int total = FS * 2 / N, measure = total / 2;   // 2 s, measure last 1 s
             for (int b = 0; b < total; b++) {
                 double in2 = 0;
@@ -143,11 +143,28 @@ int main(int argc, char **argv) {
                 process();
                 if (b >= total - measure) {
                     sumIn += in2;
-                    for (int i = 0; i < N; i++) sumOut += (double)buf[i * 2] * buf[i * 2];
+                    for (int i = 0; i < N; i++) { sumOut += (double)buf[i * 2] * buf[i * 2]; sumOutR += (double)buf[i * 2 + 1] * buf[i * 2 + 1]; }
                 }
             }
-            printf("%g %.3f\n", f, 10 * log10(sumOut / sumIn));
+            printf("%g %.3f %.3f\n", f, 10 * log10(sumOut / sumIn), 10 * log10(sumOutR / sumIn));
         }
+    } else if (!strcmp(mode, "impulse")) {
+        // unit impulse at sample 0 on both channels, then zeros: prints "outL outR" for argv[5] samples
+        settle();
+        int total = argc > 5 ? atoi(argv[5]) : 4096, done = 0;
+        bool first = true;
+        while (done < total) {
+            memset(buf, 0, N * CH * 4);
+            if (first) { buf[0] = buf[1] = 1.0f; first = false; }
+            process();
+            for (int i = 0; i < N && done < total; i++, done++) printf("%.9g %.9g\n", buf[i * 2], buf[i * 2 + 1]);
+        }
+    } else if (!strcmp(mode, "latency")) {
+        // what GetLatency reports once the config is loaded: "<100-ns units> <ms>"
+        settle();
+        HNSTIME t = -1;
+        apo->GetLatency(&t);
+        printf("%lld %.3f\n", (long long)t, t / 1e4);
     } else if (!strcmp(mode, "bench")) {
         settle();
         unsigned seed = 1;
@@ -194,9 +211,16 @@ int main(int argc, char **argv) {
         Sleep(1200);
         printf("clip run done\n");
     } else if (!strcmp(mode, "switch")) {
+        // switch [fileA fileB]: alternate two configs (default: two built-in ones) every 100 ms
+        static char fa[65536], fb[65536];
         const char *A = "preamp 0\n", *B = "preamp -6\nhp 200 48\npeak 100 6 1\n";
+        if (argc > 6) {
+            FILE *f = fopen(argv[5], "rb"); size_t n = f ? fread(fa, 1, sizeof fa - 1, f) : 0; if (f) fclose(f); fa[n] = 0;
+            f = fopen(argv[6], "rb"); n = f ? fread(fb, 1, sizeof fb - 1, f) : 0; if (f) fclose(f); fb[n] = 0;
+            A = fa; B = fb;
+        }
         writeFile(argv[2], A); settle();
-        double ph = 0, dph = 2 * M_PI * 100 / FS, maxStep = 0, prev = 0;
+        double ph = 0, dph = 2 * M_PI * 100 / FS, maxStep = 0, prev = 0; int atB = -1, atI = -1;
         int switches = 0; bool nan = false;
         for (int b = 0; b < 500; b++) {   // 5 s, switch every 100 ms
             if (b % 10 == 0) { writeFile(argv[2], (b / 10) % 2 ? B : A); switches++; }
@@ -205,13 +229,14 @@ int main(int argc, char **argv) {
             for (int i = 0; i < N; i++) {
                 double v = buf[i * 2];
                 if (!isfinite(v)) nan = true;
-                if (b > 0 || i > 0) { double d = fabs(v - prev); if (d > maxStep) maxStep = d; }
+                if (b > 0 || i > 0) { double d = fabs(v - prev); if (d > maxStep) { maxStep = d; atB = b; atI = i; } }
                 prev = v;
             }
             Sleep(10);
         }
         // a clean 100 Hz sine at amplitude <= 1.0 never steps more than 2*pi*100/48000 = 0.013 per sample
-        printf("switches=%d  max sample step=%.4f (clean sine limit 0.013 at gain<=1)  nan=%d\n", switches, maxStep, nan);
+        printf("switches=%d  max sample step=%.4f (clean sine limit 0.013 at gain<=1) at block %d sample %d  nan=%d\n",
+               switches, maxStep, atB, atI, nan);
     }
     cfg->UnlockForProcess();
     fx2->Release(); cfg->Release(); rt->Release();

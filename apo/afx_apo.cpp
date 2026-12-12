@@ -12,17 +12,28 @@
 //     peak 1000 -3 1.41           Hz, dB, Q
 //     lowshelf 100 4 0.707
 //     highshelf 10000 2 0.707
+//     peak 62 -6 9.8 L            optional channel: L or R = that speaker only (default: all channels)
 //
 // Real-time rules: APOProcess never allocates, locks or does I/O. A background thread watches
 // the file, builds a new filter chain and hands it over with an atomic pointer swap; the audio
 // thread crossfades old -> new over one buffer so changes are click-free.
 
+// Engine version: bump with every behaviour change. spectrum.py reads the marker "AFX_VERSION=x.y;" straight from the
+// DLL file (no need for it to be running). History: 1.0 biquads, 1.1 L/R bands, 1.2 FIR, 1.3 PFFFT, 1.4 latency
+// reported to Windows, 1.5 config file watch (no polling).
+#define AFX_VERSION "1.5"
+#ifdef AFX_ENGINE_ONLY          // foo_spectrum_eq includes this file for the EQ engine only (no APO / COM part)
+#include <windows.h>
+#else
 #include "apo_defs.h"
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <xmmintrin.h>
+#define PFFFT_STATIC_DEFINE
+#include "pffft.h"           // third_party/pffft (BSD-like licence): SSE real FFT
 #include <new>
 
 static const CLSID CLSID_AfxApo =
@@ -37,11 +48,38 @@ static WCHAR g_statsPath[MAX_PATH] = L"C:\\ProgramData\\AudioFilterEQ\\stats.txt
 
 enum { MAXST = 64, MAXCH = 8 };
 
-struct Stage { double b0, b1, b2, a1, a2; };
+struct Stage { double b0, b1, b2, a1, a2; unsigned mask; };   // mask: bit j = runs on channel j
+
+// FIR convolution (room correction filters from a WAV file per speaker), uniformly partitioned
+// overlap-save: blocks of FIR_B samples, FFT size 2*FIR_B, latency FIR_B samples (5.3 ms at 48 kHz).
+// When any channel has a filter, every channel goes through the block delay so they stay aligned.
+// FFTs: PFFFT real transforms; spectra stay in its internal ("unordered") layout, FIR_SPEC floats each.
+#ifndef AFX_FIR_MAXTAPS
+#define AFX_FIR_MAXTAPS 32768     // foo_spectrum_eq uses more: 192 kHz copies of the filters are 4x longer
+#endif
+enum { FIR_B = 256, FIR_N = 2 * FIR_B, FIR_SPEC = FIR_N, FIR_MAXTAPS = AFX_FIR_MAXTAPS, FIR_HIST = FIR_MAXTAPS / FIR_B };
+struct FirCh {
+    int P;                       // partitions of this channel's filter (0 = delay only)
+    float *H;                    // P x FIR_SPEC (PFFFT layout), scaled by 1/FIR_N; 16-byte aligned
+    float *fdl;                  // FIR_HIST x FIR_SPEC: spectra of the last input blocks (ring), kept at
+                                 // full length whatever P is, so a longer filter loaded later has its history
+    alignas(16) float in[FIR_N]; // previous block | block being filled
+    alignas(16) float out[FIR_B];// output of the last block, read out while the next one fills
+};
+struct Fir {
+    int pos;                     // fill position in the current block
+    unsigned long long cnt;      // blocks done (ring position = cnt % FIR_HIST)
+    int taps[MAXCH];
+    int lead[MAXCH];             // where the filter's main peak sits (samples): its delay for the mids / treble
+    FirCh ch[MAXCH];
+    PFFFT_Setup *setup;          // read-only twiddles for N = FIR_N
+    float *X, *acc, *work;       // FIR_N floats each, aligned (audio thread)
+};
 
 struct Chain {
     int n;                       // number of biquads (0 = bypass)
     double gain;                 // linear output gain
+    Fir *fir;                    // NULL = no FIR
     Stage s[MAXST];
     double z[MAXST][MAXCH][2];   // per stage, per channel state
 };
@@ -137,9 +175,191 @@ static void addButter(Chain *c, const char *type, double f, int slope, double fs
     order &= ~1;
     for (int k = 0; k < order / 2 && c->n < MAXST; k++) {
         double q = 1.0 / (2.0 * sin((2 * k + 1) * PI / (2.0 * order)));
-        if (design(c->s[c->n], type, f, 0, q, fs)) c->n++;
+        if (design(c->s[c->n], type, f, 0, q, fs)) c->s[c->n++].mask = ~0u;
     }
 }
+
+// ---------------------------------------------------------------- FIR
+static void *heapZ(SIZE_T n) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n); }
+static void heapF(void *p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
+
+static float *alignedZ(SIZE_T floats) {
+    float *p = (float *)pffft_aligned_malloc(floats * sizeof(float));
+    if (p) ZeroMemory(p, floats * sizeof(float));
+    return p;
+}
+
+static void firFree(Fir *f) {
+    if (!f) return;
+    for (int j = 0; j < MAXCH; j++) { pffft_aligned_free(f->ch[j].H); pffft_aligned_free(f->ch[j].fdl); }
+    pffft_aligned_free(f->X); pffft_aligned_free(f->acc); pffft_aligned_free(f->work);
+    if (f->setup) pffft_destroy_setup(f->setup);
+    heapF(f);
+}
+
+static void freeChain(Chain *c) {
+    if (!c) return;
+    firFree(c->fir);
+    heapF(c);
+}
+
+static bool firHist(FirCh &c) {
+    if (!c.fdl) c.fdl = alignedZ((SIZE_T)FIR_HIST * FIR_SPEC);
+    return c.fdl != NULL;
+}
+
+static Fir *firNew() {
+    Fir *f = (Fir *)heapZ(sizeof(Fir));
+    if (!f) return NULL;
+    f->setup = pffft_new_setup(FIR_N, PFFFT_REAL);
+    f->X = alignedZ(FIR_N); f->acc = alignedZ(FIR_N); f->work = alignedZ(FIR_N);
+    if (!f->setup || !f->X || !f->acc || !f->work || !firHist(f->ch[0]) || !firHist(f->ch[1])) { firFree(f); return NULL; }
+    return f;
+}
+
+// Mono WAV (float32 or 16/24/32-bit PCM; other channels ignored) -> heap array of taps. NULL on error.
+static float *wavLoad(const WCHAR *path, int fs, int *n, char *why, int whyLen) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) { _snprintf(why, whyLen, "can't open"); return NULL; }
+    LARGE_INTEGER sz; GetFileSizeEx(h, &sz);
+    if (sz.QuadPart < 44 || sz.QuadPart > 64 * 1024 * 1024) { CloseHandle(h); _snprintf(why, whyLen, "bad size"); return NULL; }
+    BYTE *d = (BYTE *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)sz.QuadPart);
+    DWORD got = 0;
+    BOOL ok = d && ReadFile(h, d, (DWORD)sz.QuadPart, &got, NULL) && got == (DWORD)sz.QuadPart;
+    CloseHandle(h);
+    if (!ok || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WAVE", 4)) { heapF(d); _snprintf(why, whyLen, "not a WAV"); return NULL; }
+    int fmt = 0, chans = 0, rate = 0, bitsPs = 0; const BYTE *data = NULL; DWORD dataLen = 0;
+    for (DWORD p = 12; p + 8 <= got;) {
+        DWORD len = *(const DWORD *)(d + p + 4);
+        if (p + 8 + len > got) len = got - p - 8;
+        if (!memcmp(d + p, "fmt ", 4) && len >= 16) {
+            fmt = *(const WORD *)(d + p + 8); chans = *(const WORD *)(d + p + 10);
+            rate = *(const DWORD *)(d + p + 12); bitsPs = *(const WORD *)(d + p + 22);
+            if (fmt == 0xFFFE && len >= 26) fmt = *(const WORD *)(d + p + 32);   // extensible: sub-format
+        } else if (!memcmp(d + p, "data", 4)) { data = d + p + 8; dataLen = len; }
+        p += 8 + len + (len & 1);
+    }
+    float *t = NULL;
+    int bps = bitsPs / 8, frame = bps * chans;
+    if (!data || chans < 1 || !(fmt == 3 && bitsPs == 32) && !(fmt == 1 && (bitsPs == 16 || bitsPs == 24 || bitsPs == 32)))
+        _snprintf(why, whyLen, "unsupported format %d/%d bit", fmt, bitsPs);
+    else if (rate != fs) _snprintf(why, whyLen, "made for %d Hz, stream is %d Hz", rate, fs);
+    else {
+        int count = (int)(dataLen / frame);
+        if (count > FIR_MAXTAPS) { LOG_ERR("FIR: %d taps, only the first %d are used", count, (int)FIR_MAXTAPS); count = FIR_MAXTAPS; }
+        if (count < 1) _snprintf(why, whyLen, "empty");
+        else if ((t = (float *)HeapAlloc(GetProcessHeap(), 0, count * sizeof(float)))) {
+            for (int i = 0; i < count; i++) {
+                const BYTE *s = data + (SIZE_T)i * frame;
+                if (fmt == 3) t[i] = *(const float *)s;
+                else if (bitsPs == 16) t[i] = *(const short *)s / 32768.0f;
+                else if (bitsPs == 24) t[i] = (float)((int)((unsigned)s[0] << 8 | (unsigned)s[1] << 16 | (unsigned)s[2] << 24) >> 8) / 8388608.0f;
+                else t[i] = (float)(*(const int *)s / 2147483648.0);
+                if (!isfinite(t[i])) t[i] = 0;
+            }
+            *n = count;
+        }
+    }
+    heapF(d);
+    return t;
+}
+
+// Load one filter into channel j: partition it and take each partition's spectrum. Not real-time.
+static bool firSet(Fir *f, int j, const float *h, int n) {
+    int P = (n + FIR_B - 1) / FIR_B;
+    FirCh &c = f->ch[j];
+    c.H = alignedZ((SIZE_T)P * FIR_SPEC);
+    if (!c.H || !firHist(c)) { pffft_aligned_free(c.H); c.H = NULL; return false; }
+    for (int k = 0; k < P; k++) {
+        ZeroMemory(f->X, FIR_N * sizeof(float));
+        for (int i = 0; i < FIR_B && k * FIR_B + i < n; i++) f->X[i] = h[k * FIR_B + i] / (float)FIR_N;
+        pffft_transform(f->setup, f->X, c.H + (SIZE_T)k * FIR_SPEC, f->work, PFFFT_FORWARD);
+    }
+    c.P = P;
+    f->taps[j] = n;
+    int pk = 0;
+    for (int i = 1; i < n; i++) if (fabsf(h[i]) > fabsf(h[pk])) pk = i;
+    f->lead[j] = pk;
+    return true;
+}
+
+static void firConvolve(Fir *f, FirCh &c, unsigned long long newest);
+
+// One block for channel c: in[] holds previous | current block -> out[] = the current block filtered.
+static void firBlock(Fir *f, FirCh &c) {
+    unsigned slot = (unsigned)(f->cnt % FIR_HIST);
+    pffft_transform(f->setup, c.in, c.fdl + (SIZE_T)slot * FIR_SPEC, f->work, PFFFT_FORWARD);
+    if (!c.P) { CopyMemory(c.out, c.in + FIR_B, FIR_B * sizeof(float)); return; }   // history only: plain delay
+    firConvolve(f, c, f->cnt);
+}
+
+// out[] = the filter applied to the input history whose newest block is ring entry 'newest'.
+static void firConvolve(Fir *f, FirCh &c, unsigned long long newest) {
+    float *acc = f->acc, *X = f->X;
+    ZeroMemory(acc, FIR_N * sizeof(float));
+    for (int k = 0; k < c.P; k++) {
+        unsigned s = (unsigned)((newest + FIR_HIST - k) % FIR_HIST);
+        pffft_zconvolve_accumulate(f->setup, c.fdl + (SIZE_T)s * FIR_SPEC, c.H + (SIZE_T)k * FIR_SPEC, acc, 1.0f);
+    }
+    pffft_transform(f->setup, acc, X, f->work, PFFFT_BACKWARD);
+    for (int i = 0; i < FIR_B; i++) {
+        float y = X[FIR_B + i];
+        c.out[i] = isfinite(y) ? y : 0.0f;
+    }
+}
+
+static inline void runFir(Fir *f, float *buf, UINT32 frames, int nch) {
+    int ch = nch < MAXCH ? nch : MAXCH;
+    for (UINT32 i = 0; i < frames; i++) {
+        float *x = buf + (SIZE_T)i * nch;
+        for (int j = 0; j < ch; j++) { f->ch[j].in[FIR_B + f->pos] = x[j]; x[j] = f->ch[j].out[f->pos]; }
+        if (++f->pos == FIR_B) {
+            for (int j = 0; j < ch; j++) {
+                FirCh &c = f->ch[j];
+                if (c.fdl) firBlock(f, c);
+                else CopyMemory(c.out, c.in + FIR_B, FIR_B * sizeof(float));   // no filter, no history: same delay
+                CopyMemory(c.in, c.in + FIR_B, FIR_B * sizeof(float));
+            }
+            f->cnt++;
+            f->pos = 0;
+        }
+    }
+}
+
+// A new FIR set takes over the input history of the old one (block position, input spectra), so a
+// config change between two FIR setups doesn't restart the filters from silence.
+static void firTakeOver(Fir *to, const Fir *from) {
+    to->pos = from->pos; to->cnt = from->cnt;
+    for (int j = 0; j < MAXCH; j++) {
+        FirCh &a = to->ch[j]; const FirCh &b = from->ch[j];
+        CopyMemory(a.in, b.in, sizeof a.in);
+        if (a.fdl && b.fdl) CopyMemory(a.fdl, b.fdl, (SIZE_T)FIR_HIST * FIR_SPEC * sizeof(float));   // same ring positions
+        // The rest of the block being played out was computed by the OLD filter: redo it with the new one,
+        // else the new chain's output jumps at the next block boundary (heard as a click mid-crossfade).
+        if (a.P && a.fdl && b.fdl && to->cnt) firConvolve(to, a, to->cnt - 1);
+        else if (!a.P) CopyMemory(a.out, a.in, sizeof a.out);   // delay only: the previous input block
+        else CopyMemory(a.out, b.out, sizeof a.out);
+    }
+}
+
+static long chainLatency(const Chain *c) {
+    if (!c || !c->fir) return 0;
+    int m = 0;
+    for (int j = 0; j < MAXCH; j++) if (c->fir->taps[j] && c->fir->lead[j] > m) m = c->fir->lead[j];
+    return FIR_B + m;
+}
+
+struct FirS {
+    char b[80];
+    explicit FirS(const Chain *c) {
+        b[0] = 0;
+        if (!c || !c->fir) return;
+        int n = _snprintf(b, sizeof b, ", FIR");
+        for (int j = 0; j < 2; j++)
+            n += _snprintf(b + n, sizeof b - n, " %s %d", j ? "R" : "L", c->fir->taps[j]);
+        _snprintf(b + n, sizeof b - n, " taps, delay %ld samples", chainLatency(c));
+    }
+};
 
 // Parse the config text into a fresh chain. Returns NULL on allocation failure.
 static Chain *buildChain(const char *text, double fs, int *bypassOut) {
@@ -148,27 +368,69 @@ static Chain *buildChain(const char *text, double fs, int *bypassOut) {
     c->gain = 1.0;
     int bypass = 0;
     double preamp = 0;
+    char firPath[MAXCH][MAX_PATH] = {{0}};               // 'fir L|R|all <path>' ({fs} = the stream's rate)
     const char *p = text;
     while (*p) {
-        char line[256]; int i = 0;
-        while (*p && *p != '\n' && i < 255) line[i++] = *p++;
+        char line[512]; int i = 0;
+        while (*p && *p != '\n' && i < 511) line[i++] = *p++;
         while (*p && *p != '\n') p++;
         if (*p) p++;
+        while (i && (line[i - 1] == '\r' || line[i - 1] == ' ' || line[i - 1] == '\t')) i--;
         line[i] = 0;
+        if (!strncmp(line, "fir ", 4)) {                 // before the '#' cut: a path may contain spaces
+            char chn[8] = {0}; int at = 0;
+            if (sscanf(line + 4, "%7s %n", chn, &at) >= 1 && at > 0) {
+                const char *path = line + 4 + at;
+                unsigned m = !_stricmp(chn, "L") ? 1u : !_stricmp(chn, "R") ? 2u : !_stricmp(chn, "all") ? ~0u : 0u;
+                for (int j = 0; j < MAXCH; j++) {
+                    if (!((m >> j) & 1u)) continue;
+                    char *o = firPath[j]; int k = 0;
+                    for (const char *s = path; *s && k < MAX_PATH - 8; s++) {
+                        if (!strncmp(s, "{fs}", 4)) { k += _snprintf(o + k, MAX_PATH - 8 - k, "%d", (int)fs); s += 3; }
+                        else o[k++] = *s;
+                    }
+                    o[k] = 0;
+                }
+            }
+            continue;
+        }
         char *hash = strchr(line, '#'); if (hash) *hash = 0;
-        char type[32] = {0}; double a = 0, b = 0, q = 0;
-        int got = sscanf(line, "%31s %lf %lf %lf", type, &a, &b, &q);
+        char type[32] = {0}, chan[8] = {0}; double a = 0, b = 0, q = 0;
+        int got = sscanf(line, "%31s %lf %lf %lf %7s", type, &a, &b, &q, chan);
         if (got < 2) continue;
+        unsigned mask = ~0u;                              // a band for one speaker only: L = ch 0, R = ch 1
+        if (got >= 5) {
+            if (!_stricmp(chan, "L")) mask = 1u;
+            else if (!_stricmp(chan, "R")) mask = 2u;
+        }
+        if (got > 4) got = 4;
         if (!strcmp(type, "bypass")) bypass = a != 0;
         else if (!strcmp(type, "preamp")) preamp = a;
         else if ((!strcmp(type, "hp") || !strcmp(type, "lp")) && got >= 3) addButter(c, type, a, (int)b, fs);
         else if (got >= 4 && fabs(b) < 0.005) continue;   // 0 dB peak/shelf = no-op: skip, costs nothing
-        else if (got >= 4 && c->n < MAXST && fabs(b) <= 30 && design(c->s[c->n], type, a, b, q, fs)) c->n++;
+        else if (got >= 4 && c->n < MAXST && fabs(b) <= 30 && design(c->s[c->n], type, a, b, q, fs)) c->s[c->n++].mask = mask;
     }
     if (preamp < -60) preamp = -60;
     if (preamp > 12) preamp = 12;
     c->gain = pow(10.0, preamp / 20.0);
     if (bypass) { c->n = 0; c->gain = 1.0; }
+    bool anyFir = false;
+    for (int j = 0; j < MAXCH; j++) anyFir |= firPath[j][0] != 0;
+    if (anyFir && !bypass && (c->fir = firNew())) {
+        int loaded = 0;
+        for (int j = 0; j < MAXCH; j++) {
+            if (!firPath[j][0]) continue;
+            WCHAR w[MAX_PATH];
+            if (!MultiByteToWideChar(CP_UTF8, 0, firPath[j], -1, w, MAX_PATH)) continue;
+            int n = 0; char why[96] = "";
+            float *h = wavLoad(w, (int)fs, &n, why, sizeof why);
+            if (!h) { LOG_ERR("FIR ch %d: %s: %s", j, firPath[j], why); continue; }
+            if (firSet(c->fir, j, h, n)) loaded++;
+            else LOG_ERR("FIR ch %d: out of memory", j);
+            heapF(h);
+        }
+        if (!loaded) { firFree(c->fir); c->fir = NULL; }
+    }
     *bypassOut = bypass;
     return c;
 }
@@ -213,6 +475,7 @@ static inline void runChain(Chain *c, float *buf, UINT32 frames, int nch) {
     for (int k = 0; k < c->n; k++) {
         const Stage s = c->s[k];
         for (int j = 0; j < ch; j++) {
+            if (!((s.mask >> j) & 1u)) continue;           // this band is for the other speaker
             double z1 = c->z[k][j][0], z2 = c->z[k][j][1];
             float *x = buf + j;
             for (UINT32 i = 0; i < frames; i++, x += nch) {
@@ -229,8 +492,10 @@ static inline void runChain(Chain *c, float *buf, UINT32 frames, int nch) {
         float g = (float)c->gain;
         for (UINT32 i = 0, n = frames * nch; i < n; i++) buf[i] *= g;
     }
+    if (c->fir) runFir(c->fir, buf, frames, nch);
 }
 
+#ifndef AFX_ENGINE_ONLY
 // ---------------------------------------------------------------- the APO object
 class AfxApo : public IAudioProcessingObject,
                public IAudioProcessingObjectRT,
@@ -244,10 +509,14 @@ class AfxApo : public IAudioProcessingObject,
     float *m_tmp = NULL;
 
     Chain *m_active = NULL;              // owned by the audio thread
+    volatile LONG m_latency = 0;         // samples of delay of m_active (audio thread writes, GetLatency reads)
     Chain *volatile m_pending = NULL;    // config thread -> audio thread
     Chain *volatile m_retired = NULL;    // audio thread -> config thread (to free)
 
     HANDLE m_thread = NULL, m_stop = NULL;
+    HANDLE m_wake = NULL;                // auto-reset: the audio thread wakes the watcher (chain retired / clip counts moved)
+    LONG64 m_sigOut = -1, m_sigIn = -1;  // audio thread: clip counts at the last wake-up it sent
+    UINT32 m_sigFrames = 0;              // audio thread: frames since then (wake-ups at most once per second of audio)
     DWORD m_tid = 0;
     FILETIME m_cfgTime = {0, 0};         // version of the config in use (the watcher starts from it)
     // clip meter: written by the audio thread only, read by the watcher (aligned 64/32-bit = atomic)
@@ -308,7 +577,13 @@ public:
 
     // IAudioProcessingObject
     STDMETHODIMP Reset() override { return S_OK; }
-    STDMETHODIMP GetLatency(HNSTIME *t) override { if (!t) return E_POINTER; *t = 0; return S_OK; }
+    // The delay this effect adds (100-ns units): 0 for biquads, the FIR block + filter lead with a FIR preset.
+    // Windows adds it to the stream latency it reports, so players that use that can keep lip-sync.
+    STDMETHODIMP GetLatency(HNSTIME *t) override {
+        if (!t) return E_POINTER;
+        *t = m_fs > 0 ? (HNSTIME)((double)m_latency / m_fs * 1e7 + 0.5) : 0;
+        return S_OK;
+    }
     STDMETHODIMP GetRegistrationProperties(APO_REG_PROPERTIES_ **pp) override {
         if (!pp) return E_POINTER;
         APO_REG_PROPERTIES_ *r = (APO_REG_PROPERTIES_ *)CoTaskMemAlloc(sizeof(APO_REG_PROPERTIES_));
@@ -394,11 +669,13 @@ public:
         // waiting for the watcher let ~50 ms through unfiltered, then switched the EQ in - a glitch.
         m_cfgTime.dwLowDateTime = m_cfgTime.dwHighDateTime = 0; m_cfgSize = 0xFFFFFFFF;
         m_oversOut = m_oversIn = 0; m_peakOut = 0;
+        m_sigOut = m_sigIn = -1; m_sigFrames = 0;
         FILETIME now; GetSystemTimeAsFileTime(&now);
         m_lockMs = (LONG64)((((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime) / 10000 - 11644473600000ULL);
         int bypass = 0, status = 0;
         m_active = readConfig(m_fs, &m_cfgTime, &m_cfgSize, &bypass, &status);
-        if (m_active) LOG_INFO("config loaded: %d biquads, gain %.2f dB%s (at lock)", m_active->n, 20 * log10(m_active->gain), bypass ? ", BYPASS" : "");
+        m_latency = chainLatency(m_active);
+        if (m_active) LOG_INFO("config loaded: %d biquads, gain %.2f dB%s%s (at lock)", m_active->n, 20 * log10(m_active->gain), bypass ? ", BYPASS" : "", FirS(m_active).b);
         else LOG_INFO("no config at lock (%s) - the watcher keeps trying", status == -1 ? "file missing" : "unreadable");
         m_locked = true;
         startWatcher();
@@ -447,7 +724,7 @@ public:
         if (m_retired == NULL) next = (Chain *)InterlockedExchangePointer((PVOID volatile *)&m_pending, NULL);
         // clip meter, only while the EQ does something (flat / bypass stays at zero cost)
         Chain *will = next ? next : m_active;
-        bool meter = will && (will->n || will->gain != 1.0) && ip->u32BufferFlags != BUFFER_SILENT;
+        bool meter = will && (will->n || will->gain != 1.0 || will->fir) && ip->u32BufferFlags != BUFFER_SILENT;
         float peakIn = 0;
         if (meter) m_oversIn += countOvers(dst, frames * m_nch, &peakIn);
         if (next) {
@@ -456,6 +733,7 @@ public:
                 // Carry filter state over where the stages line up, then crossfade.
                 int n = old->n < next->n ? old->n : next->n;
                 for (int k = 0; k < n; k++) CopyMemory(next->z[k], old->z[k], sizeof next->z[k]);
+                if (old->fir && next->fir) firTakeOver(next->fir, old->fir);
                 SIZE_T bytes = (SIZE_T)frames * m_nch * sizeof(float);
                 CopyMemory(m_tmp, dst, bytes);
                 runChain(old, dst, frames, m_nch);
@@ -467,7 +745,9 @@ public:
                     for (int j = 0; j < m_nch; j++) a[j] += (b[j] - a[j]) * t;
                 }
                 m_active = next;
+                m_latency = chainLatency(next);
                 InterlockedExchangePointer((PVOID volatile *)&m_retired, old);
+                if (m_wake) SetEvent(m_wake);           // the watcher frees it (once per EQ change)
             } else {
                 // first chain while playing (no config at lock): fade in from the dry signal, no step
                 SIZE_T bytes = (SIZE_T)frames * m_nch * sizeof(float);
@@ -480,6 +760,7 @@ public:
                     for (int j = 0; j < m_nch; j++) a[j] += (b[j] - a[j]) * t;
                 }
                 m_active = next;
+                m_latency = chainLatency(next);
             }
         } else if (m_active) {
             runChain(m_active, dst, frames, m_nch);
@@ -489,20 +770,27 @@ public:
             float peak = m_peakOut;
             m_oversOut += countOvers(dst, frames * m_nch, &peak);
             m_peakOut = peak;
+            // clip stats for spectrum.py: wake the watcher when the counts moved, at most once per second of audio
+            m_sigFrames += frames;
+            if (m_wake && (m_oversOut != m_sigOut || m_oversIn != m_sigIn) && (m_sigOut < 0 || m_sigFrames >= (UINT32)m_fs)) {
+                m_sigOut = m_oversOut; m_sigIn = m_oversIn; m_sigFrames = 0;
+                SetEvent(m_wake);
+            }
         }
-        if (m_active && (m_active->n || m_active->gain != 1.0)) op->u32BufferFlags = BUFFER_VALID;
+        if (m_active && (m_active->n || m_active->gain != 1.0 || m_active->fir)) op->u32BufferFlags = BUFFER_VALID;
     }
 
 private:
     void freeChains() {
         Chain *c;
-        if ((c = (Chain *)InterlockedExchangePointer((PVOID volatile *)&m_pending, NULL))) HeapFree(GetProcessHeap(), 0, c);
-        if ((c = (Chain *)InterlockedExchangePointer((PVOID volatile *)&m_retired, NULL))) HeapFree(GetProcessHeap(), 0, c);
-        if (m_active) { HeapFree(GetProcessHeap(), 0, m_active); m_active = NULL; }
+        if ((c = (Chain *)InterlockedExchangePointer((PVOID volatile *)&m_pending, NULL))) freeChain(c);
+        if ((c = (Chain *)InterlockedExchangePointer((PVOID volatile *)&m_retired, NULL))) freeChain(c);
+        if (m_active) { freeChain(m_active); m_active = NULL; }
     }
 
     void startWatcher() {
         m_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+        m_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
         m_inner.AddRef();   // the thread keeps our object (not the engine's) alive
         InterlockedIncrement(&g_locks);
         m_thread = CreateThread(NULL, 0, watcherMain, this, 0, &m_tid);
@@ -516,6 +804,7 @@ private:
             m_thread = NULL;
         }
         if (m_stop) { CloseHandle(m_stop); m_stop = NULL; }
+        if (m_wake) { CloseHandle(m_wake); m_wake = NULL; }
     }
 
     void writeStats(LONG64 overOut, LONG64 overIn) {
@@ -532,38 +821,67 @@ private:
         MoveFileExW(tmp, g_statsPath, MOVEFILE_REPLACE_EXISTING);   // readers never see half a file
     }
 
+    // No polling: the watcher sleeps until (a) Windows reports a change in the config folder (Spectrum saved
+    // eq.txt), (b) the audio thread retired a chain to free, (c) the clip counts moved (stats.txt for
+    // spectrum.py), or (d) stop. Timeouts only while something is in flux: clip counts still moving (one more
+    // look a second later, so the final numbers land even if the audio stops), the file was mid-write (50 ms),
+    // or the folder can't be watched yet (retry each second).
+    static HANDLE watchFolder() {
+        WCHAR dir[MAX_PATH];
+        lstrcpynW(dir, g_cfgPath, MAX_PATH);
+        WCHAR *slash = NULL;
+        for (WCHAR *q = dir; *q; q++) if (*q == L'\\') slash = q;
+        if (slash) *slash = 0;
+        HANDLE h = FindFirstChangeNotificationW(dir, FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE);
+        return h == INVALID_HANDLE_VALUE ? NULL : h;
+    }
+
     static DWORD WINAPI watcherMain(LPVOID arg) {
         AfxApo *self = (AfxApo *)arg;
         FILETIME lastWrite = self->m_cfgTime;    // what LockForProcess already loaded
         DWORD lastSize = self->m_cfgSize;
-        bool missingLogged = false;
-        LONG64 statsOut = -1, statsIn = -1;
-        DWORD statsTick = 0;
-        while (WaitForSingleObject(self->m_stop, 50) == WAIT_TIMEOUT) {
+        bool missingLogged = false, retry = false, statsMoving = false;
+        LONG64 statsOut = 0, statsIn = 0;
+        self->writeStats(0, 0);                  // new stream: counters start at zero
+        HANDLE ch = watchFolder();
+        if (!ch) LOG_ERR("can't watch the config folder - retrying every second");
+        bool check = true;                       // a save between LockForProcess and here: look once now
+        for (;;) {
+            if (check) {
+                check = false;
+                int bypass = 0, status = 0;
+                Chain *c = readConfig(self->m_fs, &lastWrite, &lastSize, &bypass, &status);
+                retry = status == -2;            // being written / replaced: look again shortly
+                if (status == -1) {
+                    if (!missingLogged) { LOG_INFO("config not found (bypass)"); missingLogged = true; }
+                } else missingLogged = false;
+                if (c) {
+                    Chain *prev = (Chain *)InterlockedExchangePointer((PVOID volatile *)&self->m_pending, c);
+                    if (prev) freeChain(prev);   // never picked up, superseded
+                    LOG_INFO("config loaded: %d biquads, gain %.2f dB%s%s", c->n, 20 * log10(c->gain), bypass ? ", BYPASS" : "", FirS(c).b);
+                }
+            }
+            HANDLE hs[3] = {self->m_stop, self->m_wake, ch};
+            DWORD n = ch ? 3 : 2, timeout = retry ? 50 : (statsMoving || !ch) ? 1000 : INFINITE;
+            DWORD w = WaitForMultipleObjects(n, hs, FALSE, timeout);
+            if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) break;
+
             Chain *r = (Chain *)InterlockedExchangePointer((PVOID volatile *)&self->m_retired, NULL);
-            if (r) HeapFree(GetProcessHeap(), 0, r);
-
-            // clip stats: at the start of a stream, then at most once a second and only when they change
+            if (r) freeChain(r);
             LONG64 o = self->m_oversOut, i = self->m_oversIn;
-            if ((o != statsOut || i != statsIn) && (statsOut < 0 || GetTickCount() - statsTick >= 1000)) {
-                self->writeStats(o, i);
-                statsOut = o; statsIn = i; statsTick = GetTickCount();
-            }
+            if (o != statsOut || i != statsIn) { self->writeStats(o, i); statsOut = o; statsIn = i; statsMoving = true; }
+            else if (w == WAIT_TIMEOUT) statsMoving = false;   // the follow-up found nothing new: sleep again
+            // (other wake-ups - e.g. our own stats.txt write in the watched folder - leave the follow-up armed)
 
-            int bypass = 0, status = 0;
-            Chain *c = readConfig(self->m_fs, &lastWrite, &lastSize, &bypass, &status);
-            if (status == -1) {
-                if (!missingLogged) { LOG_INFO("config not found (bypass)"); missingLogged = true; }
-                continue;
+            if (w == WAIT_OBJECT_0 + 2) { FindNextChangeNotification(ch); check = true; }
+            else if (w == WAIT_TIMEOUT && (retry || !ch)) {
+                check = true;
+                if (!ch && (ch = watchFolder())) LOG_INFO("watching the config folder now");
             }
-            missingLogged = false;
-            if (!c) continue;                          // unchanged, or try again next tick
-            Chain *prev = (Chain *)InterlockedExchangePointer((PVOID volatile *)&self->m_pending, c);
-            if (prev) HeapFree(GetProcessHeap(), 0, prev);   // never picked up, superseded
-            LOG_INFO("config loaded: %d biquads, gain %.2f dB%s", c->n, 20 * log10(c->gain), bypass ? ", BYPASS" : "");
         }
+        if (ch) FindCloseChangeNotification(ch);
         Chain *r = (Chain *)InterlockedExchangePointer((PVOID volatile *)&self->m_retired, NULL);
-        if (r) HeapFree(GetProcessHeap(), 0, r);
+        if (r) freeChain(r);
         InterlockedDecrement(&g_locks);
         self->m_inner.Release();
         return 0;
@@ -626,8 +944,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = h; DisableThreadLibraryCalls(h);
         char exe[MAX_PATH] = "?"; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        LOG_INFO("DLL loaded into %s", exe);
+        LOG_INFO("DLL loaded into %s (AFX_VERSION=" AFX_VERSION ";)", exe);
     }
     return TRUE;
 }
 }
+#endif  // AFX_ENGINE_ONLY

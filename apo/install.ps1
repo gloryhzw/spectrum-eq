@@ -31,6 +31,19 @@ public static class DefaultRender { public static string Id() {
     return $id.Substring($id.LastIndexOf('.') + 1)
 }
 
+# The device it was installed on can disappear: Windows makes a NEW endpoint when the DAC is plugged into another
+# USB port / hub (a new endpoint GUID). Its registry key is then gone; the old record is
+# kept as state.json.gone_<time> and this run installs fresh on the default device (originals read from there).
+$renderKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+if (Test-Path $stateFile) {
+    $old = Get-Content $stateFile -Raw | ConvertFrom-Json
+    if (-not (Test-Path "$renderKey\$($old.endpoint)")) {
+        $gone = "$stateFile.gone_" + (Get-Date -Format 'yyyyMMdd_HHmmss')
+        Move-Item $stateFile $gone
+        "device $($old.endpoint) no longer exists (plugged into another port?) - old record kept as $(Split-Path -Leaf $gone)"
+    }
+}
+
 if (-not $Endpoint) {
     if (Test-Path $stateFile) { $Endpoint = (Get-Content $stateFile -Raw | ConvertFrom-Json).endpoint }   # update in place
     else { $Endpoint = Get-DefaultRenderEndpoint }
@@ -73,10 +86,14 @@ try {
     else {
         $orig = @{}
         foreach ($n in @($slotName, $sysFxName)) { $orig[$n] = $fx.GetValue($n, $null) }
+        $origProt = (Get-ItemProperty $audioKey -ErrorAction SilentlyContinue).DisableProtectedAudioDG
+        # a device that vanished while installed left the global switch set by us: its true original is in that record
+        $prev = Get-ChildItem "$stateFile.gone_*" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($prev) { $origProt = (Get-Content $prev.FullName -Raw | ConvertFrom-Json).origProtected }
         $state = [pscustomobject]@{
             endpoint = $Endpoint; slot = $Slot; slotName = $slotName
             origSlot = $orig[$slotName]; origSysFx = $orig[$sysFxName]
-            origProtected = (Get-ItemProperty $audioKey -ErrorAction SilentlyContinue).DisableProtectedAudioDG
+            origProtected = $origProt
             installed = (Get-Date).ToString('s')
         }
         $state | ConvertTo-Json | Set-Content $stateFile -Encoding utf8

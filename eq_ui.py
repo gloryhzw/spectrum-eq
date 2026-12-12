@@ -3,7 +3,8 @@
 Mouse: drag a numbered dot = frequency + gain, drag HP / LP squares = cutoff, wheel = Q (or slope),
        double-click empty space = new band, double-click a dot = cycle type, right-click = delete / off.
 Keys:  E show/hide  B bypass  T type  Del delete  arrows nudge  , . Q  A auto preamp  [ ] preamp
-       1-9 load preset  Ctrl+1-9 save preset  Tab next handle
+       1-9 load preset  Ctrl+1-9 save preset  F2 rename preset  Tab next handle
+       L  selected band: both speakers -> L only -> R only (a per-speaker preset; parametric layout only)
 """
 import copy
 import math
@@ -18,6 +19,8 @@ import eq_core as E
 
 EQ_TOP = 24.0                                # EQ curve scale: +-24 dB over the plot height
 AMBER, AMBER_DIM, RED, GREEN = (245, 185, 70), (150, 115, 50), (235, 90, 70), (120, 200, 140)
+SPK_COL = {"L": (95, 170, 250), "R": (240, 125, 110)}     # per-speaker curves / bands (L blue, R red)
+SPK_NAME = {None: "both speakers", "L": "L speaker only", "R": "R speaker only"}
 TYPE_NAME = {"peak": "Peak", "lowshelf": "Low shelf", "highshelf": "High shelf"}
 
 
@@ -52,6 +55,9 @@ class EqEditor:
         self.menu = None           # menu_ui.Menu shared with spectrum.py (set by it)
         self.undo_eq, self.undo_t = None, 0.0
         self._memo = {}            # name -> (key, value): EQ maths only re-run when the EQ / size changes
+        self.rename = None         # {"slot", "text", "comp", "all"} while the rename box is open (F2)
+        self.rename_rects = {}     # box / save / cancel from the last draw
+        self.rename_ime_rect = None
 
     # ------------------------------------------------------------ geometry
     def fx(self, f):
@@ -129,7 +135,7 @@ class EqEditor:
         return (repr(self.eq), self.sel, self.hover, self.drag is not None, self.installed, repr(self.engine),
                 self.job_running(), int(t * 2) if self.job_running() else 0, self.undo_open(),
                 t - self.confirm_t < 4.0, self.msg if t - self.msg_t < 2.0 else "", self.msg if t - self.msg_t < 6.0 else "",
-                self.status()[0], self.fs)
+                self.status()[0], self.fs, repr(self.rename))
 
     def eq_key(self):
         return repr(self.eq), self.fs
@@ -163,6 +169,31 @@ class EqEditor:
         else:
             self.eq[hid]["on"] = not self.eq[hid]["on"]
             self.changed(f"{hid.upper()} {'on' if self.eq[hid]['on'] else 'off'}")
+
+    def cycle_speaker(self, hid):
+        """Selected band: both speakers -> L only -> R only -> both. Parametric layout only."""
+        if not isinstance(hid, int) or hid >= len(self.eq["bands"]):
+            self.note("select a band first (click a dot), then L = which speaker")
+            return
+        if self.fixed():
+            self.note("per-speaker bands need the parametric layout (N)")
+            return
+        b = self.eq["bands"][hid]
+        nxt = {None: "L", "L": "R", "R": None}[b.get("ch")]
+        if nxt:
+            b["ch"] = nxt
+        else:
+            b.pop("ch", None)
+        self.changed(f"band {hid + 1}: {SPK_NAME[nxt]}")
+
+    def set_speaker(self, hid, ch):
+        if isinstance(hid, int) and hid < len(self.eq["bands"]) and not self.fixed():
+            b = self.eq["bands"][hid]
+            if ch:
+                b["ch"] = ch
+            else:
+                b.pop("ch", None)
+            self.changed(f"band {hid + 1}: {SPK_NAME[ch]}")
 
     def wheel(self, hid, steps):
         if hid in ("hp", "lp"):
@@ -261,6 +292,9 @@ class EqEditor:
         0 undoes for 6 s; trying several layouts in a row always converts from where you started."""
         if n == self.eq.get("layout", 0):
             return
+        if n and E.is_split(self.eq):
+            self.note("this EQ has per-speaker (L/R) bands: graphic layouts are one curve for both - keep parametric")
+            return
         if not self.undo_open():
             self.undo_eq = copy.deepcopy(self.eq)
         self.undo_t = time.perf_counter()
@@ -295,9 +329,22 @@ class EqEditor:
             return "Install EQ engine", "hot"
         if time.perf_counter() - self.confirm_t < 4.0:
             return "Uninstall? click again", "warn"
+        v = E.engine_versions()
         if self.engine["outdated"]:
-            return "Update engine", "hot"
-        return "Engine on", "ok"
+            return "Update engine" + (f" to v{v['build']}" if v["build"] else ""), "hot"
+        return f"Engine v{v['apo']}" if v["apo"] else "Engine on", "ok"
+
+    def version_line(self):
+        """'Engine v1.5 · built 12-12 16:46 · foobar v1.1' for the menu."""
+        v = E.engine_versions()
+        parts = [f"Engine v{v['apo']}" if v["apo"] else "Engine (version not embedded - update it)"]
+        if v["apo_time"]:
+            parts.append("built " + time.strftime("%m-%d %H:%M", time.localtime(v["apo_time"])))
+        if self.engine["outdated"] and v["build"]:
+            parts.append(f"v{v['build']} ready")
+        if v["foobar"] is not None:
+            parts.append(f"foobar v{v['foobar']}" if v["foobar"] else "foobar component")
+        return "  ·  ".join(parts)
 
     def engine_click(self):
         if self.job_running():
@@ -385,6 +432,7 @@ class EqEditor:
             if self.engine["outdated"]:
                 eng.append({"label": "Update EQ engine", "hint": "UAC prompt", "action": lambda: self.run_engine("install")})
             eng.append({"label": "Uninstall EQ engine", "hint": "UAC prompt", "action": lambda: self.run_engine("uninstall")})
+            eng.append({"label": self.version_line(), "enabled": False})
         if not ok:
             items += eng
         presets = self.presets
@@ -396,6 +444,10 @@ class EqEditor:
                      if str(k) in presets else f"{k}  (empty)", "hint": str(k),
                      "checked": bool(cur and cur[0] == str(k)),
                      "enabled": str(k) in presets, "action": (lambda k=k: self.load_preset(k))} for k in range(1, 10)]
+
+        def rename_items():
+            return [{"label": f"{k}  {presets[str(k)]['name']}", "checked": bool(cur and cur[0] == str(k)),
+                     "action": (lambda k=k: self.start_rename(k))} for k in range(1, 10) if str(k) in presets]
 
         def save_items():
             return [{"label": f"{k}  " + (f"replace '{presets[str(k)]['name']}'" if str(k) in presets else "(empty)"),
@@ -413,14 +465,24 @@ class EqEditor:
                 self.eq["preamp"] = E.effective_preamp({**self.eq, "auto": True}, self.fs)
             self.changed("auto preamp " + ("on" if self.eq["auto"] else "off"))
 
+        sel_band = isinstance(self.sel, int) and self.sel < len(self.eq["bands"]) and not self.fixed()
+
+        def speaker_items():
+            cur_ch = self.eq["bands"][self.sel].get("ch") if sel_band else None
+            return [{"label": SPK_NAME[c].capitalize(), "checked": sel_band and cur_ch == c,
+                     "action": (lambda c=c: self.set_speaker(self.sel, c))} for c in (None, "L", "R")]
+
         items += [
             {"label": "Bypass EQ", "hint": "B", "checked": self.eq["bypass"], "enabled": ok, "action": bypass},
             {"label": "Level-matched bypass (off = pure bypass)", "checked": self.eq.get("match", False), "enabled": ok,
              "action": match},
             {"label": "Undo" if self.undo_open() else "Reset to flat", "hint": "0", "enabled": ok, "action": self.reset},
             {"label": "Bands", "sub": self.band_items, "enabled": ok},
+            {"label": f"Selected band {self.sel + 1}: speaker" if sel_band else "Selected band: speaker (click a dot first)",
+             "hint": "L", "sub": speaker_items, "enabled": ok and sel_band},
             {"label": "Load preset", "sub": load_items, "enabled": ok},
             {"label": "Save EQ as preset", "sub": save_items, "enabled": ok},
+            {"label": "Rename preset", "hint": "F2", "sub": rename_items, "enabled": ok},
             {"label": "Auto preamp (no clipping)", "hint": "A", "checked": self.eq["auto"], "enabled": ok, "action": auto},
             {"label": "Show EQ curve", "hint": "E", "checked": eq_vis, "action": toggle_vis},
         ]
@@ -481,6 +543,139 @@ class EqEditor:
             self.note(f"saved as preset {slot}")
         except OSError as e:
             self.note(f"couldn't save preset: {e}")
+
+    # ------------------------------------------------------------ rename a preset (small modal text box)
+    def start_rename(self, slot=None):
+        """Open the rename box for a slot (default: the preset in use). Typing works with an IME (Chinese)."""
+        if slot is None:
+            cur = self.current_preset()
+            slot = cur[0] if cur else None
+        k = str(slot) if slot is not None else None
+        if k not in self.presets:
+            self.note("no preset in use - Menu > Rename preset to pick one")
+            return
+        name = self.presets[k]["name"]
+        # the default 'Preset N' starts empty; a real name starts selected (typing replaces it)
+        self.rename = {"slot": k, "text": "" if name == f"Preset {k}" else name, "comp": "",
+                       "all": name != f"Preset {k}"}
+        self.rename_rects = {}
+        self.rename_ime_rect = None
+        pygame.key.start_text_input()
+
+    def end_rename(self, save):
+        r, self.rename = self.rename, None
+        pygame.key.stop_text_input()                    # back to plain keys (shortcuts, not IME text)
+        if not r or not save:
+            return
+        try:
+            self.presets = E.rename_preset(r["slot"], r["text"])
+            self.presets_mtime = self._presets_mtime()
+            self.presets_ver += 1
+            self.note(f"preset {r['slot']} renamed: {self.presets[r['slot']]['name']}")
+        except (OSError, KeyError) as e:
+            self.note(f"couldn't rename preset: {e}")
+
+    def handle_rename(self, ev):
+        """While the box is open it takes every key, text and mouse event. Returns True if used."""
+        r = self.rename
+        if r is None:
+            return False
+        if ev.type == pygame.TEXTINPUT:
+            r["text"] = ("" if r["all"] else r["text"]) + ev.text
+            r["text"] = r["text"][:E.PRESET_NAME_MAX]
+            r["comp"], r["all"] = "", False
+            return True
+        if ev.type == pygame.TEXTEDITING:                 # IME composition (not typed in yet)
+            r["comp"] = ev.text
+            return True
+        if ev.type == pygame.KEYDOWN:
+            if r["comp"]:                                 # the IME owns Enter / Esc / Backspace while composing
+                return True
+            k, ctrl = ev.key, ev.mod & pygame.KMOD_CTRL
+            if k in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                self.end_rename(True)
+            elif k == pygame.K_ESCAPE:
+                self.end_rename(False)
+            elif k == pygame.K_BACKSPACE:
+                r["text"] = "" if (r["all"] or ctrl) else r["text"][:-1]
+                r["all"] = False
+            elif k == pygame.K_DELETE and r["all"]:
+                r["text"], r["all"] = "", False
+            elif k == pygame.K_a and ctrl:
+                r["all"] = bool(r["text"])
+            elif k in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_END, pygame.K_HOME):
+                r["all"] = False
+            return True
+        if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            rects = self.rename_rects
+            if rects.get("save") and rects["save"].collidepoint(ev.pos):
+                self.end_rename(True)
+            elif rects.get("cancel") and rects["cancel"].collidepoint(ev.pos):
+                self.end_rename(False)
+            elif rects.get("box") and not rects["box"].collidepoint(ev.pos):
+                self.end_rename(False)                    # click outside = cancel
+            return True
+        return ev.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION, pygame.MOUSEWHEEL,
+                           pygame.KEYUP)
+
+    def draw_rename(self, screen, font, big):
+        r = self.rename
+        if r is None:
+            return
+        s = self.scale
+        W, H = screen.get_size()
+        shade = pygame.Surface((W, H), pygame.SRCALPHA)
+        shade.fill((0, 0, 0, 110))
+        screen.blit(shade, (0, 0))
+        bw = int(min(W - 20 * s, 460 * s))
+        lh = font.get_height()
+        bh = int(big.get_height() + lh * 3 + 70 * s)
+        box = pygame.Rect((W - bw) // 2, (H - bh) // 2, bw, bh)
+        pygame.draw.rect(screen, (28, 30, 36), box, border_radius=int(6 * s))
+        pygame.draw.rect(screen, AMBER, box, 1, border_radius=int(6 * s))
+        x, y = box.x + 14 * s, box.y + 12 * s
+        screen.blit(big.render(f"Rename preset {r['slot']}", True, AMBER), (x, y))
+        y += big.get_height() + 10 * s
+        field = pygame.Rect(int(x), int(y), int(bw - 28 * s), int(lh + 12 * s))
+        pygame.draw.rect(screen, (16, 17, 20), field, border_radius=int(3 * s))
+        pygame.draw.rect(screen, (120, 122, 130), field, 1, border_radius=int(3 * s))
+        tx, ty = field.x + 6 * s, field.centery - lh / 2
+        if r["all"] and r["text"]:                        # selected: typing replaces it
+            t = font.render(r["text"], True, (20, 20, 20))
+            pygame.draw.rect(screen, AMBER, (tx - 1, ty, t.get_width() + 2, lh))
+        else:
+            t = font.render(r["text"], True, (235, 235, 238))
+        screen.blit(t, (tx, ty), area=pygame.Rect(0, 0, field.w - 12 * s, lh + 4))
+        cx = tx + t.get_width()
+        if r["comp"]:                                     # IME text being composed, underlined
+            c = font.render(r["comp"], True, (200, 200, 205))
+            screen.blit(c, (cx + 1, ty))
+            pygame.draw.line(screen, (200, 200, 205), (cx + 1, ty + lh - 1), (cx + c.get_width(), ty + lh - 1))
+            cx += c.get_width() + 1
+        if not r["all"]:
+            pygame.draw.line(screen, AMBER, (cx + 1, ty + 1), (cx + 1, ty + lh - 2), max(1, int(1.5 * s)))
+        ime = (field.x, field.bottom, field.w, 4)
+        if ime != self.rename_ime_rect:                   # IME candidate list just under the field
+            self.rename_ime_rect = ime
+            pygame.key.set_text_input_rect(pygame.Rect(ime))
+        y = field.bottom + 8 * s
+        hint = font.render("Enter = save · Esc = cancel · empty = default name", True, (150, 152, 160))
+        screen.blit(hint, (x, y))
+        y += lh + 10 * s
+        rects = {"box": box}
+        bx = box.right - 14 * s
+        for action, label in (("cancel", "Cancel"), ("save", "Save")):
+            t = font.render(label, True, (20, 20, 20) if action == "save" else (230, 230, 232))
+            br = pygame.Rect(0, int(y), int(t.get_width() + 24 * s), int(lh + 8 * s))
+            br.right = int(bx)
+            hov = br.collidepoint(pygame.mouse.get_pos())
+            pygame.draw.rect(screen, AMBER if action == "save" else ((70, 72, 80) if hov else (44, 46, 52)), br,
+                             border_radius=int(4 * s))
+            pygame.draw.rect(screen, AMBER if hov else (90, 92, 100), br, 1, border_radius=int(4 * s))
+            screen.blit(t, (br.centerx - t.get_width() / 2, br.centery - t.get_height() / 2))
+            rects[action] = br
+            bx = br.x - 8 * s
+        self.rename_rects = rects
 
     # ------------------------------------------------------------ events
     def handle(self, ev, visible):
@@ -578,7 +773,7 @@ class EqEditor:
         if k == pygame.K_e:
             return "toggle"                       # spectrum.py owns visibility
         if not self.installed or self.job_running():
-            if k in (pygame.K_b, pygame.K_n, pygame.K_0, pygame.K_KP0, pygame.K_a) or pygame.K_1 <= k <= pygame.K_9:
+            if k in (pygame.K_b, pygame.K_n, pygame.K_0, pygame.K_KP0, pygame.K_a, pygame.K_F2) or pygame.K_1 <= k <= pygame.K_9:
                 self.locked_note()
                 return True
             return False
@@ -591,6 +786,9 @@ class EqEditor:
             return True
         if k == pygame.K_n:
             self.open_menu()
+            return True
+        if k == pygame.K_F2:
+            self.start_rename()
             return True
         if pygame.K_1 <= k <= pygame.K_9:
             slot = k - pygame.K_0
@@ -610,6 +808,9 @@ class EqEditor:
                 self.eq["auto"] = False
             self.eq["preamp"] = float(np.clip(self.eq["preamp"] + (0.5 if k == pygame.K_RIGHTBRACKET else -0.5), -30, 12))
             self.changed(f"preamp {self.eq['preamp']:+.1f} dB (manual)")
+            return True
+        if k == pygame.K_l:
+            self.cycle_speaker(self.sel)
             return True
         if k == pygame.K_TAB:
             ids = ["hp", "lp"] + list(range(len(self.eq["bands"])))
@@ -741,6 +942,8 @@ class EqEditor:
                 live = "  ·  live"
             elif age > 1.5:
                 live = f"  · applies when {self.device_name()} plays"
+        if E.is_split(self.eq) and self.engine.get("outdated"):   # an old engine ignores the L/R tags
+            return "Update the EQ engine (Menu): this one plays L/R bands on BOTH speakers", RED
         auto = "auto" if self.eq["auto"] else "manual"
         name = self.preset_label()
         text = f"EQ  {name + '  ·  ' if name else ''}{E.describe(self.eq)}  ·  preamp {pre:+.1f} dB ({auto}){live}"
@@ -769,21 +972,34 @@ class EqEditor:
         n = max(80, int(pw / 3))
         xs = np.linspace(L, L + pw, n)
         fr = E.F_MIN * (E.F_MAX / E.F_MIN) ** ((xs - L) / pw)
-        db = self.memo("curve", (self.eq_key(), n, L, pw),                 # shape only; preamp is in the status
-                       lambda: E.response_db(self.eq, fr, self.fs, with_preamp=False))
-        ys = np.clip(self.fy(db), T, T + ph)
-        pts = list(zip(xs, ys))
+        chans = E.curve_channels(self.eq)               # [None] = one curve; ['L', 'R'] = per-speaker preset
+        curves = {}
+        for c in chans:                                 # shape only; preamp is in the status
+            db = self.memo(f"curve{c}", (self.eq_key(), n, L, pw),
+                           lambda c=c: E.response_db(self.eq, fr, self.fs, with_preamp=False, ch=c))
+            curves[c] = list(zip(xs, np.clip(self.fy(db), T, T + ph)))
         # soft fill between curve and 0 dB
         fill = pygame.Surface((pw + 2, ph + 2), pygame.SRCALPHA)
-        poly = [(x - L, y - T) for x, y in pts] + [(pw, y0 - T), (0, y0 - T)]
-        pygame.draw.polygon(fill, (*col, 34), poly)
+        for c, pts in curves.items():
+            poly = [(x - L, y - T) for x, y in pts] + [(pw, y0 - T), (0, y0 - T)]
+            pygame.draw.polygon(fill, (*(col if c is None or byp else SPK_COL[c]), 34 if c is None else 22), poly)
         surf.blit(fill, (L, T))
         # selected band's own curve
         if self.sel is not None and (self.sel in ("hp", "lp") or self.sel < len(self.eq["bands"])):
             own = self.memo("own", (self.eq_key(), n, L, pw, self.sel),
                             lambda: E.response_db(self.eq, fr, self.fs, which=self.sel))
             pygame.draw.aalines(surf, AMBER_DIM, False, list(zip(xs, np.clip(self.fy(own), T, T + ph))))
-        pygame.draw.lines(surf, col, False, pts, max(2, int(2 * s)))
+        for c, pts in curves.items():                   # L wide underneath, R thin on top: where they are the
+            w = max(2, int(2 * s)) if c != "L" else max(4, int(4.5 * s))    # same, both colours still show
+            pygame.draw.lines(surf, col if c is None or byp else SPK_COL[c], False, pts, w)
+        if len(curves) > 1:                             # direct labels where the two curves differ most
+            yl, yr = np.array([p[1] for p in curves["L"]]), np.array([p[1] for p in curves["R"]])
+            k = int(np.argmax(np.abs(yl - yr)))
+            for c, ys_ in (("L", yl), ("R", yr)):
+                lab = font.render(f"{c} speaker", True, (130, 130, 135) if byp else SPK_COL[c])
+                below = ys_[k] >= (yr if c == "L" else yl)[k]
+                ly = ys_[k] + 6 * s if below else ys_[k] - lab.get_height() - 6 * s
+                surf.blit(lab, (min(xs[k] + 8 * s, L + pw - lab.get_width()), min(max(ly, T), T + ph - lab.get_height())))
 
         # handles (smaller when bands are dense, e.g. 31-band)
         bx = sorted(self.fx(b["f"]) for b in self.eq["bands"])
@@ -801,11 +1017,16 @@ class EqEditor:
                 t = font.render(hid.upper(), True, col if on else (110, 110, 115))
                 surf.blit(t, (x - t.get_width() / 2, y + r + 2 * s))
             else:
-                pygame.draw.circle(surf, col if (selected or hov) else (60, 50, 30), (x, y), r)
-                pygame.draw.circle(surf, col, (x, y), r, max(1, int(2 * s)))
+                bch = self.eq["bands"][hid].get("ch")
+                bc = SPK_COL[bch] if bch and not byp else col             # one speaker only: its colour
+                pygame.draw.circle(surf, bc if (selected or hov) else (60, 50, 30), (x, y), r)
+                pygame.draw.circle(surf, bc, (x, y), r, max(1, int(2 * s)))
                 if not self.fixed():                                    # parametric: number the bands
-                    t = font.render(str(hid + 1), True, (20, 20, 20) if (selected or hov) else col)
+                    t = font.render(str(hid + 1), True, (20, 20, 20) if (selected or hov) else bc)
                     surf.blit(t, (x - t.get_width() / 2, y - t.get_height() / 2))
+                    if bch:                                             # + which speaker, beside the dot
+                        tc = font.render(bch, True, bc)
+                        surf.blit(tc, (x + r + 2 * s, y - r - tc.get_height() / 2))
                 elif selected or hov:                                   # graphic EQ: frequency is what matters
                     b = self.eq["bands"][hid]
                     t = font.render(f"{E.fmt_hz(b['f'])}  {b['g']:+.1f} dB", True, (235, 235, 238))
@@ -898,5 +1119,5 @@ class EqEditor:
         if self.fixed():
             return (f"{h + 1}/{len(self.eq['bands'])}  {TYPE_NAME[b['type']]}  {E.fmt_hz(b['f'])}  {b['g']:+.1f} dB  Q {b['q']:.2f}"
                     f"   ·  drag up/down · ←→ next band · wheel = Q · right-click = 0 dB")
-        return (f"{h + 1}  {TYPE_NAME[b['type']]}  {E.fmt_hz(b['f'])}  {b['g']:+.1f} dB  Q {b['q']:.2f}"
-                f"   ·  wheel = Q · T = type · Del = delete · Shift = fine")
+        return (f"{h + 1}  {TYPE_NAME[b['type']]}  {E.fmt_hz(b['f'])}  {b['g']:+.1f} dB  Q {b['q']:.2f}  ·  {SPK_NAME[b.get('ch')]}"
+                f"   ·  wheel = Q · T = type · L = speaker · Del = delete · Shift = fine")

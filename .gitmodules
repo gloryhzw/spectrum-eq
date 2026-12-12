@@ -1,0 +1,3 @@
+[submodule "third_party/pffft"]
+	path = third_party/pffft
+	url = https://github.com/marton78/pffft

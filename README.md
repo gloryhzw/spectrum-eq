@@ -4,11 +4,16 @@ A system-wide equalizer for Windows, built from scratch: a small **audio plug-in
 Windows audio engine**, and a **live spectrum analyzer** you edit the EQ on with the mouse.
 
 Everything you hear through the selected output device - games, browser, music players - passes through it.
-Changes are heard within ~50 ms, the plug-in costs ~0.1 % of one CPU core, and bypass costs nothing.
+Changes are heard at once, the plug-in costs ~0.1-0.2 % of one CPU core, and bypass costs nothing.
 
 - **EQ engine** (`apo/`): C++ DLL loaded by `audiodg.exe`. High-pass / low-pass (Butterworth, 12-48 dB/oct),
   up to 24 parametric bands (peak, low shelf, high shelf) or a 3/5/10/15/31-band graphic layout, preamp,
-  bypass. Click-free changes (crossfade), never allocates or blocks on the audio thread.
+  bypass; bands for one speaker only (L / R); **FIR convolution** per speaker (room-correction filters from WAV
+  files, up to 32768 taps, partitioned FFT convolution with [PFFFT](https://github.com/marton78/pffft)).
+  Click-free changes (crossfade), never allocates or blocks on the audio thread, wakes only when `eq.txt`
+  changes (file-change notification, no polling), reports its real delay to Windows (FIR presets).
+- **foobar2000 component** (`foobar/`): the same engine inside foobar2000 for WASAPI exclusive / ASIO
+  output, which bypasses Windows effects - see [foobar/README.md](foobar/README.md).
 - **Spectrum + EQ app** (`spectrum.py`): WASAPI loopback spectrum (what Windows actually plays, *after* the
   EQ) with the EQ curve on top. Drag bands, presets, A/B bypass, install/uninstall the engine from the menu.
   CPU or GPU (OpenGL) renderer.
@@ -84,18 +89,23 @@ shows its shortcut.
 | **B** | bypass the EQ (instant A/B) | **Space** | freeze the display |
 | **0** | reset to flat (again within 6 s = undo) | **C** | channel: mix / left / right |
 | **N** | number of bands: parametric, 3, 5, 10, 15, 31 | **R** | resolution 1/3, 1/6, 1/12 octave |
-| **1-9** | load preset (**Ctrl+1-9** save) | **M** | bars / line |
+| **1-9** | load preset (**Ctrl+1-9** save, **F2** rename) | **M** | bars / line |
 | **A** | auto preamp (never clips) | **P** | peak hold |
 | **[ ]** | manual preamp -/+ 0.5 dB | **V** | frame rate 60 / 30 / 15 fps |
 | **E** | show / hide the EQ curve (keeps working) | **G** | renderer GPU / CPU |
 | **Tab, arrows, , .** | select / nudge freq, gain, Q | **F** | full screen (borderless) |
 | **T, Del** | band type / delete | **H, F1** | help |
+| **L** | selected band: both speakers / L only / R only | | |
 
 - **Band layouts.** *Parametric*: place up to 24 bands anywhere. *3 / 5 / 10 / 15 / 31 bands*: fixed
   standard frequencies (bass-mid-treble, 2, 1, 2/3, 1/3 octave), drag up/down only. Switching layout fits
   the new bands to your current curve (within 0.25 dB at every band centre) - nothing you hear jumps.
+- **Per-speaker bands** (parametric only): select a band and press **L** to make it L-only, R-only or
+  back to both (also Menu > *Selected band: speaker*). Normally every band is for both speakers; a
+  preset with L/R bands shows two curves (L blue, R red) and `L/R split` in the status line. One preamp
+  covers both speakers (auto preamp uses the higher curve).
 - **Presets**: 1 Flat, 2 HP 45 Hz, 3 Bass +, 4 Vocal, 5 Night; your own in `eq_presets.json`.
-- **Status line** shows the preset in use (`preset 6 Contour …`, `(edited)` once you change it; found by
+- **Status line** shows the preset in use (`preset 6 Speakers …`, `(edited)` once you change it; found by
   comparing the EQ with every slot, so it is right after a restart too), the EQ, the preamp and `· live`
   once the engine has loaded the change. Menu > Load preset ticks the same preset.
 - **Minimise** sends the window to the system tray (no taskbar button): click the tray icon to bring it
@@ -111,7 +121,7 @@ shows its shortcut.
 ## The EQ file
 
 The app and the engine talk through one text file, `C:\ProgramData\AudioFilterEQ\eq.txt`. The engine
-re-reads it within ~50 ms of a change, so you can also edit it by hand (the app picks hand edits up too):
+re-reads it as soon as it changes, so you can also edit it by hand (the app picks hand edits up too):
 
 ```
 bypass 0
@@ -123,7 +133,16 @@ lpoff 16000.0 24      # low-pass off
 peak 1000.0 3.00 1.414        # Hz, gain dB, Q
 lowshelf 100.0 4.00 0.707
 highshelf 8000.0 -2.00 0.707
+peak 62.0 -6.00 9.800 L        # optional L / R at the end: that speaker only
+fir L C:\filters\room_L_{fs}.wav  # FIR per speaker (L / R / all); {fs} = the stream's sample rate
+fir R C:\filters\room_R_{fs}.wav
 ```
+
+FIR files: mono WAV (float32 or 16/24/32-bit PCM) made for the stream's rate - a file for another rate is
+refused (logged), so keep one per rate and let `{fs}` pick it. They run after the biquads and preamp, add a
+256-sample block delay (5.3 ms at 48 kHz) plus the filter's own lead (its main peak), and the engine reports
+that total to Windows (`GetLatency`) so players that use it keep lip-sync. Make the filters with your
+room-measurement tool of choice (REW, DRC, …); the status line shows `FIR room + bass timing · +17 ms delay`.
 
 Lines the engine doesn't know (`autopreamp`, `layout`, `hpoff`, `lpoff`, comments) are ignored by it.
 0 dB bands are skipped and cost nothing.
@@ -133,13 +152,14 @@ Lines the engine doesn't know (`autopreamp`, `layout`, `hpoff`, `lpoff`, comment
 ```
  any app ──► Windows audio engine (audiodg.exe) ──► [ afx_apo.dll : EQ ] ──► DAC
                                    ▲                         │
-                    eq.txt ────────┘ (watcher thread)        └─► WASAPI loopback ──► spectrum.py
+                    eq.txt ────────┘ (watcher thread,        └─► WASAPI loopback ──► spectrum.py
+                       ▲                  change notification)
                        ▲                                                          (bars = sound after EQ)
                        └──────────── spectrum.py writes it when you edit
 ```
 
 - **Engine**: an APO (Audio Processing Object) COM DLL registered as the endpoint's *mode effect* (MFX).
-  A watcher thread parses `eq.txt`, designs the biquads (RBJ cookbook, Butterworth sections for HP/LP) and
+  A watcher thread sleeps on a file-change notification for the config folder, parses `eq.txt`, designs the biquads (RBJ cookbook, Butterworth sections for HP/LP) and
   hands a new filter chain to the audio thread with an atomic pointer swap; the audio thread crossfades old →
   new over one buffer. Details, gotchas and registry layout: [apo/README.md](apo/README.md).
 - **App**: `eq_core.py` (EQ model, same maths as the DLL, file format, layout fitting, presets),
@@ -161,9 +181,11 @@ icon, `tools/make_icon.py`) and points the desktop shortcut *Spectrum* at it wit
 
 ## Building the engine
 
-No Visual Studio needed - the build uses the `ziglang` pip package (clang + mingw headers):
+No Visual Studio needed - the build uses the `ziglang` pip package (clang + mingw headers). PFFFT is a git
+submodule:
 
 ```bat
+git submodule update --init
 pip install ziglang
 apo\build.cmd            :: normal build  (log level 1: errors, lock/unlock, config loads)
 apo\build.cmd debug      :: + every COM call, format check and interface query in the log
@@ -171,8 +193,9 @@ apo\build.cmd quiet      :: errors only
 ```
 
 Log lines above the chosen level are removed at compile time. The prebuilt `afx_apo.dll` is not in the
-repository; build it, then install from the app (**Update engine** appears whenever the built DLL differs
-from the installed one).
+repository; build it, then install from the app (**Update engine to vX.Y** appears whenever the built DLL
+differs from the installed one). The engine button shows the installed version (`Engine v1.5`, read from
+the `AFX_VERSION=` marker in the DLL file; bump `AFX_VERSION` in `afx_apo.cpp` with every behaviour change).
 
 ## Tests
 
@@ -180,7 +203,7 @@ from the installed one).
 run_tests.cmd
 ```
 
-51 tests, ~100 s, **headless**: no window appears (SDL dummy driver; the GPU renderer draws into an
+~60 tests, ~110 s, **headless**: no window appears (SDL dummy driver; the GPU renderer draws into an
 off-screen OpenGL buffer), the real EQ file and settings are never touched (temporary copies), the engine
 state is faked (no UAC, no audio restart). Screenshots go to `%TEMP%\afx_ui_shots`.
 The few real-window tests (minimise / restore, tray) park the window off-screen as a tool window (no
@@ -190,6 +213,7 @@ they can run while you use the PC.
 | File | What |
 |---|---|
 | `tests/test_eq_core.py` | EQ maths vs scipy, file round-trip, layout fitting accuracy, auto preamp |
+| `apo/test_fir.py` | FIR: impulse responses vs numpy (5000 / 300 taps, L-only, all), after HP + band + preamp, 16/24-bit WAVs, wrong-rate refusal, bypass, reported latency (`GetLatency`), click-free switching between FIR setups, CPU |
 | `tests/test_apo_offline.py` | the DLL loaded in `apo/test_host.exe`: accuracy (0.000 dB vs scipy), bypass, CPU cost, click-free live changes, COM aggregation |
 | `tests/test_ui.py` | editing, reset/undo, presets, hand-edited file reload, locked without engine, engine button states, band picker, menus, 3 window sizes |
 | `tests/test_gpu.py` | GPU picture == CPU picture (pixel compare), switching, fallback on failure, real (hidden) OpenGL window resize / re-create, real window minimise / restore via the tray icon or the taskbar (`tests/minimize_check.py`) |
@@ -226,7 +250,8 @@ one band 2 µs, HP48 + LP48 + 10 bands 40 µs (0.4 %).
   It restores the recorded values exactly.
 - Installs from the app use `apo\try_apo.ps1`: install → check the device can still open a stream →
   automatic uninstall if not.
-- Exclusive-mode / ASIO playback bypasses all Windows effects, including this one.
+- Exclusive-mode / ASIO playback bypasses all Windows effects, including this one - for foobar2000 use the
+  component in `foobar/`, which runs the same engine and config inside the player.
 
 ## Project layout
 
@@ -239,6 +264,8 @@ gpu_render.py      OpenGL renderer (moderngl)
 tray.py            system-tray icon (plain ctypes): minimise to tray, Show / Quit menu
 hp_player.py       stand-alone file player with a live high-pass filter
 apo/               the engine: C++ source, build, install / uninstall / trial scripts, offline test host
+foobar/            foo_spectrum_eq: the engine as a foobar2000 DSP (exclusive / ASIO output)
+third_party/pffft  FFT library (git submodule, BSD-like licence)
 tests/             pytest suite + perf / profiling tools
 run_tests.cmd      runs everything
 ```
@@ -246,7 +273,10 @@ run_tests.cmd      runs everything
 ## Known limitations
 
 - One output device at a time (the default playback device at install time, or `-Endpoint`).
-- Same EQ on all channels; no per-channel EQ, no FIR / convolution, no room-correction measurement yet.
+- Per-speaker bands and FIR are for the first two channels (L / R); multichannel layouts get the shared bands.
+- No measurement / filter design in the app: FIR filters come from your own room-measurement tool.
+- The system engine runs at the Windows mix rate (one rate for all apps); the foobar2000 component runs at
+  each track's rate and needs FIR files for those rates.
 - Unsigned DLL: needs `DisableProtectedAudioDG`, like other third-party APOs that aren't driver-signed.
 - Developed and measured on one machine (Windows 11 build 26300, a USB DAC using the inbox USB Audio 2.0
   driver). Devices whose drivers already have their own effects in the MFX slot are refused by the
@@ -254,4 +284,5 @@ run_tests.cmd      runs everything
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Third-party: [PFFFT](https://github.com/marton78/pffft) (BSD-like, submodule); the foobar2000
+component builds against the foobar2000 SDK (© Peter Pawlowski, its own licence, not included).

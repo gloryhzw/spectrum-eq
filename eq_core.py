@@ -43,8 +43,25 @@ def flat(layout=0):
     return with_layout(eq, layout) if layout else eq
 
 
-def _band(t, f, g, q):
-    return {"type": t, "f": float(f), "g": float(g), "q": float(q)}
+def _band(t, f, g, q, ch=None):
+    """A band. ch 'L' / 'R' = that speaker only; None (no key stored) = both - the normal case."""
+    b = {"type": t, "f": float(f), "g": float(g), "q": float(q)}
+    if ch in CHANNELS:
+        b["ch"] = ch
+    return b
+
+
+CHANNELS = ("L", "R")
+
+
+def is_split(eq):
+    """True if any band is for one speaker only, or the EQ has room-correction FIR filters (one per speaker)."""
+    return any(b.get("ch") in CHANNELS for b in eq["bands"]) or bool(eq.get("fir"))
+
+
+def curve_channels(eq):
+    """The distinct curves this EQ has: [None] (both speakers the same) or ['L', 'R']."""
+    return list(CHANNELS) if is_split(eq) else [None]
 
 
 def with_layout(eq, n, fs=48000):
@@ -54,6 +71,8 @@ def with_layout(eq, n, fs=48000):
     out["layout"] = n
     if n == 0:
         return out                                   # free: keep the bands as they are, now editable freely
+    if is_split(eq):                                 # a graphic EQ is one curve for both speakers
+        raise ValueError("per-speaker (L/R) bands only work in the parametric layout")
     spec = LAYOUTS[n]
     centres = [f for _, f, _ in spec]
     target = response_db(eq, centres, fs, which="bands") if eq["bands"] else np.zeros(len(spec))
@@ -103,7 +122,10 @@ def to_text(eq, fs=48000):
         p = eq[k]
         lines.append(f"{x + k if p['on'] else k + 'off'} {p['f']:.1f} {p['slope']}")
     for b in eq["bands"]:
-        lines.append(f"{x}{b['type']} {b['f']:.1f} {b['g']:.2f} {b['q']:.3f}")
+        ch = f" {b['ch']}" if b.get("ch") in CHANNELS else ""      # one speaker only (engine: channel L / R)
+        lines.append(f"{x}{b['type']} {b['f']:.1f} {b['g']:.2f} {b['q']:.3f}{ch}")
+    for ch, path in sorted((eq.get("fir") or {}).items()):          # room-correction FIR per speaker
+        lines.append(f"{x}fir {ch} {path}")
     return "\n".join(lines) + "\n"
 
 
@@ -113,16 +135,23 @@ _PINK = np.geomspace(40, 12000, 240)
 def loudness_offset(eq, fs=48000):
     """Level change of the whole EQ (filters + preamp) for pink noise - equal energy per octave, a fair
     stand-in for music. Used as the gain during level-matched bypass."""
-    db = response_db(eq, _PINK, fs)
+    db = np.concatenate([response_db(eq, _PINK, fs, ch=c) for c in curve_channels(eq)])   # both speakers
     return float(10 * np.log10(np.mean(10 ** (db / 10))))
 
 
 def parse(text):
     eq = flat()
     for ln in text.splitlines():
+        w = ln.strip().split(None, 2)
+        if len(w) == 3 and w[0].lower() in ("fir", "xfir") and w[1].upper() in CHANNELS:
+            eq.setdefault("fir", {})[w[1].upper()] = w[2].strip()   # (the path may contain spaces / '#')
+            continue
         ln = ln.split("#", 1)[0].split()
         if len(ln) < 2:
             continue
+        ch = None
+        if len(ln) >= 4 and ln[-1].upper() in CHANNELS:      # 'peak 62 -6 9.8 L': one speaker only
+            ch = ln.pop().upper()                             # (a tag on hp / lp is ignored, like the engine does)
         try:
             t, v = ln[0].lower(), [float(x) for x in ln[1:]]
         except ValueError:
@@ -148,7 +177,7 @@ def parse(text):
             slope = int(v[1])
             eq[k] = {"on": t in ("hp", "lp") and slope >= 12, "f": v[0], "slope": slope if slope in SLOPES else 24}
         elif t in BAND_TYPES and len(v) >= 3 and len(eq["bands"]) < MAX_BANDS:
-            eq["bands"].append(_band(t, v[0], v[1], v[2]))
+            eq["bands"].append(_band(t, v[0], v[1], v[2], ch))
     if not any(l.split()[:1] == ["autopreamp"] for l in text.splitlines()):
         eq["auto"] = eq["preamp"] == 0       # hand-written file without the flag: auto unless it sets a preamp
     if eq["layout"] and [(b["type"], b["f"]) for b in eq["bands"]] != [(t, float(f)) for t, f, _ in LAYOUTS[eq["layout"]]]:
@@ -234,6 +263,35 @@ def engine_state():
     return {"installed": installed, "endpoints": names, "outdated": outdated}
 
 
+FOOBAR_LOG = CFG_PATH.with_name("foobar.log")      # foo_spectrum_eq (foobar2000 component) writes here
+_ver_cache = {}
+
+
+def dll_version(path, marker=b"AFX_VERSION"):
+    """(version, file time) of an engine DLL from its '<marker>=x.y;' string, read from the file itself (works
+    whether or not it is running). version '' = a build from before versions were embedded; None = no file."""
+    import re
+    path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return None, None
+    key = (str(path), marker, st.st_mtime, st.st_size)
+    if key not in _ver_cache:
+        found = re.findall(re.escape(marker) + rb"=([0-9][0-9.]*);", path.read_bytes())
+        _ver_cache[key] = found[-1].decode() if found else ""            # a log: the latest line wins
+    return _ver_cache[key], st.st_mtime
+
+
+def engine_versions():
+    """{'apo': installed engine version, 'apo_time': its file time, 'build': latest build's version,
+        'foobar': foo_spectrum_eq version from its log (None = never used)}"""
+    apo, t = dll_version(DLL_PATH)
+    build, _ = dll_version(BUILD_DLL)
+    foo, _ = dll_version(FOOBAR_LOG, b"FOO_SEQ_VERSION")    # the last session's "loaded" line: wherever foobar lives
+    return {"apo": apo, "apo_time": t, "build": build, "foobar": foo}
+
+
 def engine_installed():
     return engine_state()["installed"]
 
@@ -280,8 +338,9 @@ def biquad(kind, f, g, q, fs):
     return np.array(b) / a[0], np.array(a) / a[0]
 
 
-def sections(eq, fs, which="all"):
-    """List of (b, a). which = 'all', 'hp', 'lp' or a band index."""
+def sections(eq, fs, which="all", ch=None):
+    """List of (b, a). which = 'all', 'hp', 'lp' or a band index. ch 'L' / 'R' = what that speaker gets
+    (bands for the other one left out); None = every band (the same thing unless the EQ is split)."""
     out = []
     for k in ("hp", "lp"):
         p = eq[k]
@@ -291,30 +350,92 @@ def sections(eq, fs, which="all"):
                 q = 1 / (2 * np.sin((2 * i + 1) * np.pi / (2 * order)))
                 out.append(biquad(k, p["f"], 0, q, fs))
     for i, b in enumerate(eq["bands"]):
+        if ch and which in ("all", "bands") and b.get("ch") not in (None, ch):
+            continue                                     # the other speaker's band
         if which in ("all", "bands", i) and 1 < b["f"] < fs * 0.499 and abs(b["g"]) >= 0.005:   # 0 dB = no-op
             out.append(biquad(b["type"], b["f"], b["g"], b["q"], fs))
     return out
 
 
-def response_db(eq, freqs, fs, which="all", with_preamp=True):
+def response_db(eq, freqs, fs, which="all", with_preamp=True, ch=None):
+    if ch is None and which in ("all", "bands") and is_split(eq):
+        raise ValueError("this EQ is different for each speaker: pass ch='L' or ch='R'")   # never sum both
     z1 = np.exp(-2j * np.pi * np.asarray(freqs, float) / fs)
     h = np.ones(len(z1), complex)
-    for b, a in sections(eq, fs, which):
+    for b, a in sections(eq, fs, which, ch):
         h *= (b[0] + b[1] * z1 + b[2] * z1 ** 2) / (a[0] + a[1] * z1 + a[2] * z1 ** 2)
     db = 20 * np.log10(np.abs(h) + 1e-12)
+    if which in ("all", "bands") and ch and (eq.get("fir") or {}).get(ch):
+        db = db + fir_db(eq["fir"][ch], freqs, fs)
     if which == "all" and with_preamp:
         db += effective_preamp(eq, fs)
     return db
+
+
+_FIR_CACHE = {}
+
+
+def fir_path(path, fs):
+    """The filter file for this sample rate ({fs} in the name), else the 48 kHz one."""
+    for r in (int(fs), 48000, 44100):
+        pth = Path(str(path).replace("{fs}", str(r)))
+        if pth.exists():
+            return pth
+    return None
+
+
+def fir_db(path, freqs, fs):
+    """Magnitude (dB) of a room-correction FIR file at freqs; 0 dB if the file is missing (the engine skips it too)."""
+    pth = fir_path(path, fs)
+    if pth is None:
+        return np.zeros(len(freqs))
+    key = (str(pth), pth.stat().st_mtime)
+    if key not in _FIR_CACHE:
+        from scipy.io import wavfile
+        rate, x = wavfile.read(str(pth))
+        h = np.asarray(x, float)
+        if x.dtype.kind in "iu":                               # integer PCM: counts -> -1..1
+            h = h / 2.0 ** (8 * x.dtype.itemsize - 1)
+        if h.ndim > 1:
+            h = h[:, 0]
+        n = 1 << 16
+        H = np.abs(np.fft.rfft(h, n))
+        _FIR_CACHE[key] = (np.fft.rfftfreq(n, 1 / rate), 20 * np.log10(H + 1e-12), int(np.argmax(np.abs(h))), rate)
+    f, d = _FIR_CACHE[key][:2]
+    return np.interp(np.asarray(freqs, float), f, d)
+
+
+FIR_BLOCK = 256                                   # the engine's FIR block (afx_apo.cpp FIR_B): its fixed delay
+
+
+def fir_delay_ms(eq, fs=48000):
+    """Delay a preset's FIR adds, as the engine reports it to Windows: the 256-sample block + the longest
+    filter lead (its main peak = how far it starts early). (0, False) without a FIR or in bypass; the flag
+    says whether a filter has a lead (bass timing correction)."""
+    if eq.get("bypass") or not eq.get("fir"):
+        return 0.0, False
+    best, lead_any, any_file = 0.0, False, False
+    for path in eq["fir"].values():
+        pth = fir_path(path, fs)
+        if pth is None:
+            continue
+        fir_db(path, [1000.0], fs)                # fills the cache
+        _, _, pk, rate = _FIR_CACHE[(str(pth), pth.stat().st_mtime)]
+        any_file = True
+        lead_any |= pk > 0
+        best = max(best, (FIR_BLOCK + pk) / rate * 1000)
+    return (best, lead_any) if any_file else (0.0, False)
 
 
 _GRID = np.geomspace(F_MIN, F_MAX, 600)
 
 
 def effective_preamp(eq, fs=48000):
-    """Auto: just enough cut that the curve never goes above 0 dB (no clipping from boosts)."""
+    """Auto: just enough cut that the curve never goes above 0 dB (no clipping from boosts). One preamp for
+    both speakers: a split EQ uses the higher of its two curves."""
     if not eq["auto"]:
         return float(np.clip(eq["preamp"], -30, 12))
-    peak = float(np.max(response_db(eq, _GRID, fs, with_preamp=False)))
+    peak = max(float(np.max(response_db(eq, _GRID, fs, with_preamp=False, ch=c))) for c in curve_channels(eq))
     return -round(max(0.0, peak), 1) + 0.0          # + 0.0: never show "-0.0"
 
 
@@ -328,11 +449,40 @@ def load_presets():
     return pr
 
 
-def save_preset(slot, eq, name=None):
-    pr = load_presets()
-    pr[str(slot)] = {"name": name or f"Preset {slot}", "eq": copy.deepcopy(eq), "saved": time.strftime("%Y-%m-%d %H:%M")}
+PRESET_NAME_MAX = 40
+
+
+def _write_presets(pr):
+    """Only what differs from the built-ins goes to the file."""
     user = {k: v for k, v in pr.items() if k not in BUILTIN_PRESETS or v != BUILTIN_PRESETS[k]}
-    PRESET_FILE.write_text(json.dumps(user, indent=1), encoding="utf-8")
+    PRESET_FILE.write_text(json.dumps(user, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def save_preset(slot, eq, name=None):
+    """Store the EQ in a slot. Replacing one of the user's own presets keeps the name they gave it."""
+    pr = load_presets()
+    k = str(slot)
+    old = pr.get(k)
+    if not name and old and old != BUILTIN_PRESETS.get(k):
+        name = old["name"]
+    pr[k] = {"name": name or f"Preset {slot}", "eq": copy.deepcopy(eq), "saved": time.strftime("%Y-%m-%d %H:%M")}
+    _write_presets(pr)
+    return pr
+
+
+def rename_preset(slot, name):
+    """Give a stored preset a new name. Empty = the slot's default (a built-in's own name if it still holds
+    the built-in EQ, else 'Preset N'). Raises KeyError for an empty slot."""
+    pr = load_presets()
+    k = str(slot)
+    if k not in pr:
+        raise KeyError(f"preset {k} is empty")
+    name = " ".join(str(name).split())[:PRESET_NAME_MAX]
+    if not name:
+        b = BUILTIN_PRESETS.get(k)
+        name = b["name"] if b and b["eq"] == pr[k]["eq"] else f"Preset {k}"
+    pr[k]["name"] = name
+    _write_presets(pr)
     return pr
 
 
@@ -348,6 +498,14 @@ def describe(eq):
         parts.append(f"{n}-band" + (f" ({active} set)" if active else " (all 0 dB)"))
     elif eq["bands"]:
         parts.append(f"{len(eq['bands'])} band{'s' if len(eq['bands']) > 1 else ''}")
+    if eq.get("fir"):
+        ms, timing = fir_delay_ms(eq)
+        what = "FIR room + bass timing" if timing else "FIR room correction"
+        parts.append(f"{what} ({'+'.join(sorted(eq['fir']))})" + (f" · +{ms:.0f} ms delay" if ms else " · file missing"))
+    if any(b.get("ch") in CHANNELS for b in eq["bands"]):
+        nl = sum(b.get("ch") == "L" for b in eq["bands"])
+        nr = sum(b.get("ch") == "R" for b in eq["bands"])
+        parts.append(f"L/R split ({nl} L only, {nr} R only)")
     return " · ".join(parts) or "flat"
 
 

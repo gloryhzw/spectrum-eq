@@ -31,10 +31,12 @@ def rbj(kind, f, g, q):
     return np.hstack([np.array(b) / a[0], np.array(a) / a[0]])
 
 
-def expected(cfg_lines, freqs):
+def expected(cfg_lines, freqs, ch="L"):
     sos, gain = [], 0.0
     for ln in cfg_lines:
         t = ln.split()
+        if len(t) >= 5 and t[4].upper() != ch:
+            continue                                  # a band for the other speaker
         if t[0] == "preamp": gain = float(t[1])
         elif t[0] in ("hp", "lp"):
             order = int(t[2]) // 6
@@ -52,6 +54,7 @@ CASES = {
     "HP 45 Hz 24 dB/oct": ["hp 45 24"],
     "HP 45 Hz 12 + LP 15 kHz 48": ["hp 45 12", "lp 15000 48"],
     "EQ mix + preamp": ["preamp -6", "lowshelf 100 6 0.707", "peak 1000 -4 2", "highshelf 8000 3 0.707", "peak 3500 5 4"],
+    "per speaker: L / R / both": ["preamp -2", "peak 60 -6 4 L", "peak 100 5 2 R", "peak 1000 -4 2", "highshelf 8000 3 0.707 r"],
 }
 FREQS = [20, 30, 45, 60, 100, 250, 1000, 3500, 8000, 12000, 15000, 18000]
 
@@ -59,14 +62,16 @@ worst_all = 0
 for name, lines in CASES.items():
     open(CFG, "w").write("\n".join(lines) + "\n")
     out, err = host("sweep", *map(str, FREQS))
-    meas = np.array([float(l.split()[1]) for l in out.split("\n") if l.strip()])
-    exp = expected(lines, FREQS)
-    worst = np.max(np.abs(meas - exp)[exp > -60])
-    worst_all = max(worst_all, worst)
-    print(f"\n{name}: worst error {worst:.3f} dB")
-    print("   Hz   " + " ".join(f"{f:>7}" for f in FREQS))
-    print("  meas  " + " ".join(f"{v:7.2f}" for v in meas))
-    print("  exact " + " ".join(f"{v:7.2f}" for v in exp))
+    rows = [l.split() for l in out.split("\n") if l.strip()]
+    print(f"\n{name}:")
+    print("     Hz   " + " ".join(f"{f:>7}" for f in FREQS))
+    for col, ch in ((1, "L"), (2, "R")):
+        meas = np.array([float(r[col]) for r in rows])
+        exp = expected(lines, FREQS, ch)
+        worst = np.max(np.abs(meas - exp)[exp > -60])
+        worst_all = max(worst_all, worst)
+        print(f"  {ch} meas  " + " ".join(f"{v:7.2f}" for v in meas) + f"   worst error {worst:.3f} dB")
+        print(f"  {ch} exact " + " ".join(f"{v:7.2f}" for v in exp))
 
 open(CFG, "w").write("bypass 1\nhp 200 48\npreamp -10\n")
 out, _ = host("sweep", "50", "1000")

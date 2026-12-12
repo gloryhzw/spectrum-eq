@@ -3,6 +3,7 @@ import pygame
 import pytest
 
 from harness import run_ui, NotYet
+import eq_core  # noqa: E402  (path set up by harness)
 
 K = pygame
 
@@ -271,12 +272,13 @@ def test_locked_without_engine():
 
 def test_engine_button_update_and_uninstall_confirm():
     def outdated(c):
-        c.expect(c.ed.engine_button()[0] == "Update engine")
+        c.expect(c.ed.engine_button()[0].startswith("Update engine"))       # "... to v1.5"
         c.engine["outdated"] = False
         c.ed.last_check = 0
 
     def first_click(c):
-        c.expect(c.ed.engine_button()[0] == "Engine on")
+        lbl = c.ed.engine_button()[0]
+        c.expect(lbl == "Engine on" or lbl.startswith("Engine v"))        # version when the DLL carries one
         return c.click(c.button("engine"))
 
     def second_click(c):
@@ -442,3 +444,103 @@ def test_sizes_and_help_render(size):
         c.shot(f"menu_{size[0]}.png")
 
     run_ui([resize, helpkey, menu, check], eq_text="hp 45 24\npeak 1000 3 1\n")
+
+
+def _text(t):
+    return [pygame.event.Event(pygame.TEXTINPUT, {"text": t})]
+
+
+def test_rename_preset_with_f2_and_menu():
+    def save2(c):
+        return c.key(K.K_2, pygame.KMOD_LCTRL)
+
+    def f2(c):
+        c.expect("2" in c.ed.presets, "preset 2 saved")
+        return c.key(K.K_F2)
+
+    def typing(c):
+        c.expect(c.ed.rename and c.ed.rename["slot"] == "2" and c.ed.rename_rects, "rename box drawn")
+        assert c.ed.rename["text"] == "", "an unnamed slot starts empty"
+        # keys that are shortcuts elsewhere (q = quit, b = bypass) are just text here
+        return _text("Room q") + c.key(K.K_BACKSPACE) + c.key(K.K_BACKSPACE) + _text(" 房間b") + c.key(K.K_RETURN)
+
+    def saved(c):
+        c.expect(c.ed.rename is None, "closed by Enter")
+        assert c.ed.presets["2"]["name"] == "Room 房間b", c.ed.presets["2"]["name"]
+        assert not c.ed.eq["bypass"], "b typed in the box must not bypass"
+        assert "preset 2 Room 房間b" in c.ed.status()[0], c.ed.status()[0]
+        c.shot("rename_saved.png")
+        return c.key(K.K_F2)
+
+    def replace_then_cancel(c):
+        c.expect(c.ed.rename and c.ed.rename["all"], "a named preset opens selected")
+        return _text("Other") + c.key(K.K_ESCAPE)
+
+    def cancelled(c):
+        c.expect(c.ed.rename is None, "closed by Esc")
+        assert c.ed.presets["2"]["name"] == "Room 房間b", "Esc keeps the old name"
+        return c.key(K.K_F10)
+
+    def menu_sub(c):
+        return c.move(c.menu_row("Rename preset"))
+
+    def pick3(c):
+        return c.click(c.menu_row("3  Bass"))
+
+    def box3(c):
+        c.expect(c.ed.rename and c.ed.rename["slot"] == "3" and c.ed.rename_rects.get("save"), "box for preset 3")
+        c.shot("rename_box.png")
+        return _text("Deep") + c.click(c.ed.rename_rects["save"].center)
+
+    def check(c):
+        c.expect(c.ed.rename is None, "Save button")
+        assert c.ed.presets["3"]["name"] == "Deep" and c.ed.presets["2"]["name"] == "Room 房間b"
+        assert eq_core.load_presets()["3"]["name"] == "Deep", "written to the presets file"
+
+    run_ui([save2, f2, typing, saved, replace_then_cancel, cancelled, menu_sub, pick3, box3, check],
+           eq_text="peak 174 -10 5.21\n")
+
+
+def test_per_speaker_band_with_l_key():
+    def select(c):
+        return c.click(c.band_pos(1))
+
+    def to_l(c):
+        c.expect(c.ed.sel == 1, "band 2 selected")
+        assert c.ed.eq["bands"][1]["ch"] == "L" and c.ed.eq["bands"][0].get("ch") is None
+        return c.key(K.K_l)
+
+    def to_r(c):
+        c.expect(c.ed.eq["bands"][1].get("ch") == "R", "L -> R")
+        c.shot("per_speaker.png")
+        return c.key(K.K_l)
+
+    def to_both(c):
+        c.expect("ch" not in c.ed.eq["bands"][1], "R -> both")
+        assert not eq_core.is_split(c.ed.eq) and "split" not in c.ed.status()[0]
+        return c.key(K.K_l)
+
+    def written(c):
+        c.expect(c.ed.eq["bands"][1].get("ch") == "L", "both -> L")
+        c.expect("peak 62.0 -6.00 9.800 L" in eq_core.CFG_PATH.read_text(), "written to eq.txt")
+        assert "L/R split" in c.ed.status()[0], c.ed.status()[0]
+        c.ed.choose_layout(10)
+        assert c.ed.eq["layout"] == 0 and c.ed.eq["bands"][1]["ch"] == "L", "graphic layouts refused for split EQs"
+        return []
+
+    run_ui([select, to_l, to_r, to_both, written], eq_text="peak 174 -10 5.21\npeak 62 -6 9.8 L\n")
+
+
+def test_split_preset_warns_with_an_old_engine():
+    def warn(c):
+        txt, col = c.ed.status()
+        assert "Update the EQ engine" in txt and col == eq_ui_red(), txt
+        c.shot("split_old_engine.png")
+        c.engine["outdated"] = False
+        c.ed.engine = eq_core.engine_state()
+        txt, _ = c.ed.status()
+        assert "Update" not in txt and "L/R split" in txt, txt
+        return []
+
+    run_ui([warn], eq_text="peak 174 -10 5.21\npeak 62 -6 9.8 L\npeak 62 -3 9.8 R\n",
+           engine={"installed": True, "endpoints": ["Test DAC"], "outdated": True})

@@ -30,11 +30,14 @@ try {
     $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(($fxKey -replace '^HKLM:\\', ''),
         [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
         [Security.AccessControl.RegistryRights]'SetValue, QueryValues')
-    if ($null -eq $s.origSlot) { $rk.DeleteValue($s.slotName, $false) }
-    else { $rk.SetValue($s.slotName, $s.origSlot, [Microsoft.Win32.RegistryValueKind]::String) }
-    if ($null -eq $s.origSysFx) { $rk.DeleteValue($sysFxName, $false) }
-    else { $rk.SetValue($sysFxName, [int]$s.origSysFx, [Microsoft.Win32.RegistryValueKind]::DWord) }
-    $rk.Close()
+    if ($null -eq $rk) { "device $($s.endpoint) no longer exists (plugged into another port?) - nothing to restore there" }
+    else {
+        if ($null -eq $s.origSlot) { $rk.DeleteValue($s.slotName, $false) }
+        else { $rk.SetValue($s.slotName, $s.origSlot, [Microsoft.Win32.RegistryValueKind]::String) }
+        if ($null -eq $s.origSysFx) { $rk.DeleteValue($sysFxName, $false) }
+        else { $rk.SetValue($sysFxName, [int]$s.origSysFx, [Microsoft.Win32.RegistryValueKind]::DWord) }
+        $rk.Close()
+    }
     if ($null -eq $s.origProtected) { Remove-ItemProperty $audioKey 'DisableProtectedAudioDG' -ErrorAction SilentlyContinue }
     else { New-ItemProperty $audioKey 'DisableProtectedAudioDG' -Value ([int]$s.origProtected) -PropertyType DWord -Force | Out-Null }
     Remove-Item -Recurse -Force "HKLM:\SOFTWARE\Classes\CLSID\$clsid" -ErrorAction SilentlyContinue

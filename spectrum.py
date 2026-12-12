@@ -72,9 +72,11 @@ HELP = [
     ("Right-click", "Delete band, or turn HP / LP off"),
     ("Arrows , .", "Nudge selected: freq, gain, Q   Tab: next"),
     ("T  Del", "Type of selected band / delete it"),
+    ("L", "Selected band: both speakers -> L only -> R only"),
     ("B", "Bypass the EQ (instant A/B)"),
     ("A  [ ]", "Auto preamp (no clipping) / manual preamp"),
     ("1-9", "Load preset   Ctrl+1-9: save current EQ"),
+    ("F2", "Rename the preset in use"),
     ("0", "Reset EQ to flat (press again within 6 s = undo)"),
     ("N", "Choose the bands: parametric, 3, 5, 10, 15 or 31 (list)"),
     ("E", "Show / hide the EQ curve (it keeps working)"),
@@ -788,6 +790,8 @@ def main():
                 screen = pygame.display.get_surface()       # maximise / drag-resize
                 menu.close()
                 continue
+            if ed.rename is not None and ed.handle_rename(ev):   # the rename box takes keys / text / clicks
+                continue
             if menu.is_open and menu.handle(ev):            # an open menu takes every event
                 continue
             if ev.type == pygame.KEYDOWN and ev.key == pygame.K_F10:
@@ -1094,13 +1098,15 @@ def main():
             if show_help:
                 draw_help(surf, font, big, scale)
             menu.draw(surf, font)                       # menus on top of everything
+            ed.draw_rename(surf, font, big)             # the rename box above even the menu
 
         stats_key = (tuple(v for _, v, _ in fields), frozen, silent, spectrum_on, tuple(stats_rect))
         ui_key = (W, H, T, L, R, B, head_rows[0], one_row, len(stat_rows), frozen, silent, eq_vis, show_help,
                   now - toast[0] < 1.2, menu.ui_key(), ed.ui_key())
         if not silent:
             last_activity = now
-        busy = now - last_activity < 3.0 or ed.drag is not None or ed.job_running() or show_help or menu.is_open
+        busy = (now - last_activity < 3.0 or ed.drag is not None or ed.job_running() or show_help or menu.is_open
+                or ed.rename is not None)
         # nothing can have changed: bars at rest (silent and fallen, or frozen), no input, same UI and numbers
         settled = frozen or (silent and float(shown.max()) <= DB_FLOOR and
                              (not peaks_on or float(peak.max()) <= DB_FLOOR + 1))

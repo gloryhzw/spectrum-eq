@@ -37,6 +37,7 @@ Changes are heard at once, the plug-in costs ~0.1-0.2 % of one CPU core, and byp
 
 - [Quick start](#quick-start)
 - [Using the app](#using-the-app)
+- [Room calibration guide](#room-calibration-guide)
 - [The EQ file](#the-eq-file)
 - [How it works](#how-it-works)
 - [Building the engine](#building-the-engine)
@@ -117,6 +118,46 @@ shows its shortcut.
   EQ is doing something; flat / bypass stay at zero cost.
   While minimised nothing is analysed or drawn; the EQ keeps working.
 - Settings, window size / position, renderer and frame rate are remembered (`spectrum_state.json`).
+
+## Room calibration guide
+
+Your room changes the sound more than anything else in the chain: below ~300 Hz, reflections and room modes
+make peaks of +10 dB and dips of -20 dB at the seat. A measurement shows where they are; the EQ fixes the
+peaks. You need a measurement microphone with a calibration file (e.g. miniDSP UMIK-1 / UMIK-2) and
+[REW](https://www.roomeqwizard.com/) (free).
+
+**1. Measure without the EQ**
+- Press **B** in Spectrum (bypass) - REW plays through the same device, so the EQ would be in the measurement.
+- Mic at ear height where your head is, pointing at the ceiling; load the mic's **90°** calibration file in REW.
+- In REW: Preferences > Soundcard = your DAC (shared mode) and the mic; check the level (aim for ~75 dB SPL
+  at the seat), then **Measure** a sweep for each speaker (REW's output channel L, then R).
+- Better: measure 3-7 positions about 15-30 cm apart around your head and average them (REW: All SPL >
+  Average). Peaks that show up everywhere are the room; what moves between positions is not worth EQ.
+
+**2. Make the EQ in REW** (EQ window, per speaker)
+- Equaliser: **Generic**; target: a gentle house curve (flat from ~300 Hz up, a few dB more bass below);
+  match range ~20-300 Hz (above it, the response changes with every head movement).
+- Let it **cut only** (REW: limit boost to 0 dB). Dips are cancellations - boosting them burns amplifier
+  power and does nothing at the seat; peaks are what you hear as boom.
+- **Save filter settings to file** - one file per speaker.
+
+**3. Load it**
+```bat
+python tools\import_rew.py left.txt --ch L right.txt --ch R --apply
+```
+This replaces the bands in `eq.txt` (preamp / HP / LP / FIR lines are kept, backup `eq.txt.bak`); Spectrum and
+the engine pick it up at once and auto preamp keeps it from clipping. Without `--apply` it only prints the
+lines. Save it as a preset in Spectrum (Menu > EQ > *Save EQ as preset*) so you can compare.
+
+**4. Check and compare**
+- Press **B** to hear before / after, and measure again with the EQ on - the peaks should be gone, the
+  response a few dB smoother. Small changes heard over a few days beat big ones heard in a minute.
+
+**Optional: FIR room correction (level + timing).** REW can also export its EQ as an impulse response
+(File > Export > *filters impulse response as WAV*, one per speaker, 44.1 and 48 kHz). Point `fir` lines at
+them (see [The EQ file](#the-eq-file)); tools such as DRC or rePhase can additionally correct the bass timing
+(mixed phase). FIR presets add ~5-20 ms of delay - fine for music, maybe not for games. For hi-res playback in
+foobar2000 (exclusive mode), make 88.2-192 kHz copies with `python tools\fir_hires.py <folder>`.
 
 ## The EQ file
 
@@ -267,6 +308,7 @@ apo/               the engine: C++ source, build, install / uninstall / trial sc
 foobar/            foo_spectrum_eq: the engine as a foobar2000 DSP (exclusive / ASIO output)
 third_party/pffft  FFT library (git submodule, BSD-like licence)
 tests/             pytest suite + perf / profiling tools
+tools/             import_rew.py (REW / Equalizer APO filters -> eq.txt), fir_hires.py, icon / shortcut
 run_tests.cmd      runs everything
 ```
 
